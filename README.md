@@ -200,27 +200,46 @@ python evaluate.py           # indexes samples/eval in a temp dir and reports hi
 
 `evaluate.py` reports top-1 / top-5 hit rates for text, visual, and combined search; how often no-match queries are correctly flagged as weak; indexing time per screenshot; search latency; index storage; and how often the detected source app is right, wrong, missing, or claimed for a screenshot with no particular app.
 
-Results on `samples/eval` (EasyOCR 1.7.2 English, OpenCLIP 3.3 `ViT-B-32`/`laion2b_s34b_b79k`, PyTorch 2.15 CPU on an Intel i7-13620H laptop, November 2026):
+Results on `samples/eval` (EasyOCR 1.7.2 English, OpenCLIP 3.3 `ViT-B-32`/`laion2b_s34b_b79k`, PyTorch 2.15 CPU on an Intel i7-13620H laptop, November 2026). Hit rates are over the **25** queries that have a relevant screenshot; the other 3 count under "no-match flagged weak". The two runs differ in whether matching text by meaning was on (it needs `sentence-transformers`):
 
-| Mode | Top-1 | Top-5 | No-match queries flagged weak |
-|---|---|---|---|
-| Text (incl. labels) | 80% | 84% | 3/3 |
-| Visual | 96% | 100% | 3/3 |
-| **Combined** | **96%** | **100%** | 3/3 |
+| Mode | Top-1, meaning off (Nov 21) | Top-5, meaning off | Top-1, meaning on (earlier run) | Top-5, meaning on | No-match flagged weak |
+|---|---|---|---|---|---|
+| Text (incl. labels) | 80% | 84% | 80% | 84% | 3/3 |
+| Visual | 96% | 100% | 96% | 100% | 3/3 |
+| **Combined** | **100%** | **100%** | **96%** | **100%** | 3/3 |
 
-| Query type | Text | Visual | Combined (top-1) |
-|---|---|---|---|
-| Exact text | 5/6 | 5/6 | 6/6 |
-| Approximate wording | 6/6 | 6/6 | 6/6 |
-| Visual description | 3/6 | 6/6 | 6/6 |
-| Synonym | 2/2 | 2/2 | 1/2 |
-| Visually ambiguous | 1/2 | 2/2 | 2/2 |
-| Source app | 3/3 | 3/3 | 3/3 |
+| Query type | Text | Visual | Combined top-1, meaning off | Combined top-1, meaning on |
+|---|---|---|---|---|
+| Exact text | 5/6 | 5/6 | 6/6 | 6/6 |
+| Approximate wording | 6/6 | 6/6 | 6/6 | 6/6 |
+| Visual description | 3/6 | 6/6 | 6/6 | 6/6 |
+| Synonym | 2/2 | 2/2 | 2/2 | 1/2 |
+| Visually ambiguous | 1/2 | 2/2 | 2/2 | 2/2 |
+| Source app | 3/3 | 3/3 | 3/3 | 3/3 |
 
 - **Source app:** 3 of 3 mock-ups right (Discord from its interface text; Excel and PowerShell from both look and text), none wrong, and none claimed for the 61 screenshots with no particular app.
-- **Cost:** indexing 12.5 s per screenshot (about 9 s of it text recognition), search 487 ms on average (570 ms at the 95th percentile, mostly embedding the query), and 31 KB of index and thumbnail storage per screenshot.
+- **Cost (Nov 21 run, before the speed-ups described under [Setup](#setup)):** indexing 3.7 s per screenshot (these synthetic screenshots are mostly small), search 103 ms on average and 109 ms at the 95th percentile (not counting the first search, which builds the text index), and 31 KB of index and thumbnail storage per screenshot.
 
-Hit rates are over the 25 queries that have a relevant screenshot. "Text" includes generated labels, which is how it answers half the visual descriptions (the "sunset" and "stop sign" tags, for example).
+"Text" includes generated labels, which is how it answers half the visual descriptions (the "sunset" and "stop sign" tags, for example). **These numbers are in-sample:** the thresholds and weights below were tuned on this same set, and its images and queries were written together, so it flatters the app. The held-out check below is a fairer estimate.
+
+### Held-out check
+
+To see how the tuned settings hold up on screenshots they weren't tuned on, a separate set of **36 screenshots** was rendered from HTML in headless Microsoft Edge (pull requests, a chat app, terminals, code editors in light and dark themes, bar/pie/line charts, emails, a flight booking, a calendar, a spreadsheet, a login page, a 404 page, a recipe, an article, a shop page, a map, a music player, a social post, a bank statement, settings toggles, a kanban board, a video call, and pictures with no text such as a sunset, a night sky, a landscape, a chess board, and a QR-code-like grid), including near-duplicates meant to confuse (a second terminal, a second bar chart, a second Amazon email). **33 queries** with known answers were written before any search was run: exact text (7), approximate wording (7), visual descriptions (12), meaning without shared words (4), and no relevant screenshot (3). Meaning matching was off. This set isn't in the repository.
+
+| Mode | Top-1 | Top-5 | No-match flagged weak |
+|---|---|---|---|
+| Text (incl. labels) | 63% (19/30) | 70% (21/30) | 3/3 |
+| Visual | 83% (25/30) | 93% (28/30) | 2/3 |
+| **Combined** | **87% (26/30)** | **97% (29/30)** | 2/3 |
+
+Every exact-text and approximate-wording query was found first. The misses show where ranking is weakest:
+- "video call with participants": 27th (the tiles of coloured initials don't look like a call to the visual model).
+- "dark code editor": 2nd, behind a black terminal window.
+- "login screen": 2nd, behind a kanban card that says "Refactor login"; one matching word counted as a strong match.
+- "money sent to me by a friend": 2nd, behind an Amazon email.
+- "pizza delivery receipt" (no right answer) wasn't flagged as uncertain because the word "delivery" appears in an email.
+
+Indexing took 6.5–6.7 s per 1280×800 screenshot on an idle laptop (see [Setup](#setup) for the breakdown).
 
 Tuning decisions that came from this evaluation, all on small data, so treat them as starting points:
 - Scaling the text term in the fusion by its score (unscaled, stray partial matches like "red" in "refused" pushed visual-description queries to 1/6 top-1).
@@ -249,7 +268,7 @@ One example, run on 17 unique real screenshots (document drawings, a game, a bre
 pytest
 ```
 
-Tests use small deterministic fake models ([tests/fakes.py](tests/fakes.py)), so they need no downloads or GPU. They cover indexing, individually chosen screenshots (adding more, changes, deletions, unavailable drives, overlap with folders, choosing a removed screenshot again), the file picker, change detection (touched files, same-size edits, edits that keep size and time, reusing results for identical copies), overlapping folders, unreadable folders, files vanishing mid-scan, interrupted runs, retries, keeping earlier results when reprocessing fails, EXIF orientation, content hashes, model and label changes, index upgrades, persistence, ordering, ranking, full-text matching (stems, accents, scripts without spaces), synonyms, label evidence rules (unknown by default, filenames ignored, ambiguous wording), Unicode text, empty input, copy image (full resolution, transparency, errors, originals untouched), local accounts (password hashing and its cost, upgrading older hashes at sign-in, wrong passwords, sign-in throttling in the Streamlit interface, account deletion, moving a pre-accounts library, guest-library cleanup after the grace period and after the app exits), cloud accounts (sign-in, upgrading older password hashes, isolation between accounts, upload checks, backup/download, deletion), background indexing jobs (progress, cancelling while running, waiting for models, queueing, keeping progress when stopped, never removing missing files after a cancelled scan), identical-copy grouping, matching text by meaning, and the web backend (local-only checks, the custom-header requirement, sign-in and throttling, guest clean-up, indexing, search, detail, rename and delete, folder management, cancelling, one visitor can't see or cancel another's jobs or read files outside the library). The sync and web tests need `fastapi` and are skipped without it.
+195 tests, all passing on Windows 11 with Python 3.14 (November 2026), in about a minute. Tests use small deterministic fake models ([tests/fakes.py](tests/fakes.py)), so they need no downloads or GPU. They cover indexing, individually chosen screenshots (adding more, changes, deletions, unavailable drives, overlap with folders, choosing a removed screenshot again), the file picker, change detection (touched files, same-size edits, edits that keep size and time, reusing results for identical copies), overlapping folders, unreadable folders, files vanishing mid-scan, interrupted runs, retries, keeping earlier results when reprocessing fails, EXIF orientation, content hashes, model and label changes, index upgrades, persistence, ordering, ranking, full-text matching (stems, accents, scripts without spaces), synonyms, label evidence rules (unknown by default, filenames ignored, ambiguous wording), Unicode text, empty input, copy image (full resolution, transparency, errors, originals untouched), local accounts (password hashing and its cost, upgrading older hashes at sign-in, wrong passwords, sign-in throttling in the Streamlit interface, account deletion, moving a pre-accounts library, guest-library cleanup after the grace period and after the app exits), cloud accounts (sign-in, upgrading older password hashes, isolation between accounts, upload checks, backup/download, deletion), background indexing jobs (progress, cancelling while running, waiting for models, queueing, keeping progress when stopped, never removing missing files after a cancelled scan), identical-copy grouping, matching text by meaning, and the web backend (local-only checks, the custom-header requirement, sign-in and throttling, guest clean-up, indexing, search, detail, rename and delete, folder management, cancelling, one visitor can't see or cancel another's jobs or read files outside the library). The sync and web tests need `fastapi`, the faster text detector's test needs PyTorch, and the Streamlit sign-in tests need `streamlit`; each is skipped without its package. The fake models can't measure accuracy or speed; that's what `evaluate.py` is for.
 
 ## Project layout
 
@@ -283,7 +302,8 @@ Tests use small deterministic fake models ([tests/fakes.py](tests/fakes.py)), so
 - OCR quality drops on small, stylized, or low-contrast text. Only the configured OCR languages are recognized.
 - CLIP-style visual search understands broad concepts, colors, and well-known people, logos, and apps, but not fine details; region embeddings help with small elements but not tiny ones (under ~64 px regions aren't analysed), and its similarity scores are only loosely calibrated — the "strong match" threshold is a heuristic tuned on synthetic data.
 - OCR with the default English model misreads some accented words (e.g. "Käsespätzle" as "Kasespatzle"); search ignores accents, so these are still found. Add languages with `SNAPRECALL_OCR_LANGS`.
-- The evaluation set is synthetic and small; real screenshot collections will behave differently. Its app screenshots are mock-ups drawn by `generate_samples.py`, so they test the evidence rules, not recognition of real app designs.
+- The evaluation set is synthetic and small, and the ranking was tuned on it (100% combined top-1 there, 87% on the held-out set of 36 rendered screenshots); real screenshot collections will behave differently. Its app screenshots are mock-ups drawn by `generate_samples.py`, so they test the evidence rules, not recognition of real app designs.
+- A result counts as a strong match when half of the query's words appear in it, so with a two-word query one stray word is enough: "login screen" put a kanban card saying "Refactor login" above a login page, and "pizza delivery receipt" wasn't flagged as uncertain because an email mentioned "delivery". Not fixed yet.
 - Generated labels are guesses. Source-app descriptions and tag thresholds were tuned on the synthetic set and **one** real screenshot (a Discord message, found as Discord with 0.65 confidence from its look; not included in the repository). Expect missed and occasionally wrong apps until they are checked on a larger, consented set of real screenshots (see [Evaluating on your own screenshots](#evaluating-on-your-own-screenshots)). Only the ~40 apps in `labels.py` can be named; tags come from a fixed list of ~70 objects and scenes.
 - **Matching text by meaning is a trade-off.** It rescues searches where the screenshot never shows the query's word but its text is related ("plane" finds a cartoon whose text says "Departures", "Gates", "Baggage"; on one real 22-screenshot library, that screenshot moved from 13th to 2nd). But it only decides the order when no result is a strong match, and similarity values for genuinely related text (about 0.26) are barely above those of loosely related text, so it can also promote a wrong screenshot: on `samples/eval` it costs one top-1 result ("a blaze", 100% → 96% combined; top-5 stays 100%). Both findings come from small sets (25 and 20 labelled queries) and the threshold (`SNAPRECALL_MEANING_THRESHOLD`) is untuned; raise it to make the signal more conservative, or set `SNAPRECALL_TEXT_MEANING=0` to switch it off. It only reads recognized text, so a screenshot with no text gets nothing from it, and recognized text longer than the model's input limit is cut off.
 - Loading the text meaning model adds a third helper process (more memory, not measured) and about 90 MB of download. Its vectors for recognized text are cached in memory only, so the first search after each start embeds every screenshot's text.
