@@ -272,3 +272,26 @@ def test_identical_copies_excludes_itself_and_unhashed_records():
     a, b, c = hashed("a.png", "aa"), hashed("b.png", "aa"), hashed("c.png", "zz")
     assert identical_copies(a, [a, b, c]) == [b]
     assert identical_copies(hashed("n.png", None), [hashed("m.png", None)]) == []
+
+
+def test_query_vectors_are_remembered_per_model():
+    import search as search_module
+    from fakes import FakeEmbedder
+
+    class Counting(FakeEmbedder):
+        def __init__(self, name):
+            super().__init__(name)
+            self.text_calls = 0
+
+        def embed_text(self, text):
+            self.text_calls += 1
+            return super().embed_text(text)
+
+    search_module._query_cache.clear()
+    a = Counting("model-a")
+    first = search_module.query_vectors(a, "red button")
+    again = search_module.query_vectors(a, "red button")
+    assert a.text_calls == 2 and all((x == y).all() for x, y in zip(first, again))  # one pass, 2 texts
+    b = Counting("model-b")
+    search_module.query_vectors(b, "red button")
+    assert b.text_calls == 2  # another model doesn't reuse a's vectors

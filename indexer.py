@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import io
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -25,6 +26,8 @@ from config import SUPPORTED_EXTENSIONS, THUMBNAIL_SIZE, Config
 from labels import compute_labels, label_model
 from models import Embedder, OcrEngine
 from storage import ImageRecord, Storage
+
+_OCR_THREAD = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snaprecall-ocr")  # see process_image
 
 ProgressFn = Callable[[int, int, str], None]
 CancelFn = Callable[[], bool]
@@ -309,17 +312,18 @@ def process_image(path: Path, config: Config, ocr: OcrEngine | None = None,
         return ImageRecord(path=rec.path, size=rec.size, mtime_ns=rec.mtime_ns, status="error", error=reason)
 
     problems = []
+    # Text recognition takes most of the time, so it runs on another thread while the visual
+    # model works on the same image (in the app each model is its own process, so they really
+    # run at the same time).
+    ocr_job = None
     if ocr is not None and rec.ocr_model != ocr.name:
-        try:
-            result = ocr.extract(image)
-            rec.ocr_text, rec.ocr_confidence, rec.ocr_model = result.text, result.confidence, ocr.name
-        except Exception:
-            problems.append("text recognition failed")
+        ocr_job = _OCR_THREAD.submit(ocr.extract, image)
+    visual_problems = []
     if embedder is not None and rec.embed_model != embedder.name:
         try:
             rec.embedding, rec.embed_model = embedder.embed_image(image), embedder.name
         except Exception:
-            problems.append("visual analysis failed")
+            visual_problems.append("visual analysis failed")
     embedding_current = embedder is not None and rec.embed_model == embedder.name
     if embedding_current and config.enable_regions and rec.region_model != region_model(embedder):
         try:
@@ -327,7 +331,14 @@ def process_image(path: Path, config: Config, ocr: OcrEngine | None = None,
             rec.region_embeddings = embedder.embed_images(crops) if crops else None
             rec.region_model = region_model(embedder)
         except Exception:
-            problems.append("detail analysis failed")
+            visual_problems.append("detail analysis failed")
+    if ocr_job is not None:
+        try:
+            result = ocr_job.result()
+            rec.ocr_text, rec.ocr_confidence, rec.ocr_model = result.text, result.confidence, ocr.name
+        except Exception:
+            problems.append("text recognition failed")
+    problems += visual_problems
     # Labels are cheap (they reuse the text and embeddings), so they are recomputed whenever the
     # image is processed. With visual search on, they wait for a current embedding.
     if embedder is None or embedding_current:

@@ -143,11 +143,26 @@ def visual_scores(records: list[ImageRecord], q: np.ndarray, embedder: Embedder)
     return scores
 
 
+_query_cache: OrderedDict = OrderedDict()
+_QUERY_CACHE_LIMIT = 256
+
+
 def query_vectors(embedder: Embedder, query: str) -> tuple[np.ndarray, np.ndarray]:
     """(plain query, query for visual search). The visual one averages the plain query with
-    "a screenshot of ..."; CLIP matches screenshots better that way. One batched model pass."""
+    "a screenshot of ..."; CLIP matches screenshots better that way. One batched model pass.
+
+    Recent queries are remembered per model, so changing a filter, the sort order, or the folder
+    (which searches again with the same words) doesn't run the model again."""
+    key = (embedder.name, query)
+    if key in _query_cache:
+        _query_cache.move_to_end(key)
+        return _query_cache[key]
     plain, framed = embed_texts(embedder, [query, f"a screenshot of {query}"])
-    return plain, normalize(plain + framed)
+    vectors = plain, normalize(plain + framed)
+    _query_cache[key] = vectors
+    while len(_query_cache) > _QUERY_CACHE_LIMIT:
+        _query_cache.popitem(last=False)
+    return vectors
 
 
 def search(query: str, records: list[ImageRecord], embedder: Embedder | None = None,
