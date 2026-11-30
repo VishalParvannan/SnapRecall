@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS removed_images (   -- screenshots the user removed; s
     removed_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_folder_images_image ON folder_images(image);
+CREATE INDEX IF NOT EXISTS idx_images_sha256 ON images(sha256);
 """
 
 
@@ -264,6 +265,22 @@ class Storage:
                 "UPDATE images SET sha256 = ? WHERE path = ? AND size = ? AND mtime_ns = ?",
                 (sha256, path, size, mtime_ns),
             )
+
+    def find_by_sha256(self, sha256: str, exclude: str | None = None) -> ImageRecord | None:
+        """An indexed copy of the same content (most recently indexed first), not counting `exclude`.
+        Records that failed are skipped; their results are no use to a copy."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM images WHERE sha256 = ? AND path != ? AND status != 'error' "
+                "ORDER BY status = 'ok' DESC, indexed_at DESC, path LIMIT 1",
+                (sha256, exclude or ""),
+            ).fetchone()
+        return _to_record(row) if row else None
+
+    def update_file_info(self, path: str, size: int, mtime_ns: int) -> None:
+        """Record a new size and modified time for a file whose content is known to be unchanged."""
+        with self._connect() as conn:
+            conn.execute("UPDATE images SET size = ?, mtime_ns = ? WHERE path = ?", (size, mtime_ns, path))
 
     def member_paths(self, folder: str) -> set[str]:
         with self._connect() as conn:

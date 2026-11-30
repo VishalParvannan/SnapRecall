@@ -40,6 +40,9 @@ class ScanPlan:
     changed: list[Path] = field(default_factory=list)
     retry: list[Path] = field(default_factory=list)  # failed before, or model changed
     unchanged: list[Path] = field(default_factory=list)
+    # Same content as indexed, but a new modified time (copied back, touched, synced): (path, size, mtime_ns).
+    # Only their file info is updated; they are also listed in unchanged or retry.
+    touched: list[tuple[Path, int, int]] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     errors: list[tuple[str, str]] = field(default_factory=list)
     previous: dict[str, ImageRecord] = field(default_factory=dict)
@@ -61,6 +64,7 @@ class IndexReport:
     removed: int = 0
     failed: list[tuple[str, str]] = field(default_factory=list)
     cancelled: bool = False  # stopped on request; the rest is picked up by the next scan
+    copies_reused: int = 0  # new or changed files whose content was already indexed under another path
 
 
 def _describe(exc: OSError) -> str:
@@ -69,6 +73,14 @@ def _describe(exc: OSError) -> str:
     if isinstance(exc, FileNotFoundError):
         return "No longer exists"
     return f"Could not be read ({exc.__class__.__name__})"
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def discover_images(folder: Path) -> tuple[list[Path], list[tuple[str, str]]]:
@@ -135,19 +147,19 @@ def needs_update(rec: ImageRecord, ocr: OcrEngine | None, embedder: Embedder | N
 
 
 def plan_scan(folder: Path, storage: Storage, ocr: OcrEngine | None = None,
-              embedder: Embedder | None = None, regions: bool = False) -> ScanPlan:
-    """Compare files on disk with the index using (size, mtime) fingerprints."""
+              embedder: Embedder | None = None, regions: bool = False, verify: bool = False) -> ScanPlan:
+    """Compare files on disk with the index (see `_plan_paths`)."""
     paths, errors = discover_images(folder)
     removed = storage.removed_paths()  # screenshots the user removed from the library
     paths = [p for p in paths if str(p) not in removed]
-    plan = _plan_paths(paths, errors, storage, ocr, embedder, regions)
+    plan = _plan_paths(paths, errors, storage, ocr, embedder, regions, verify)
     if plan.complete:
         plan.missing = sorted(storage.member_paths(str(folder)) - {str(p) for p in paths})
     return plan
 
 
 def plan_individual(picked: list[Path], storage: Storage, ocr: OcrEngine | None = None,
-                    embedder: Embedder | None = None, regions: bool = False) -> ScanPlan:
+                    embedder: Embedder | None = None, regions: bool = False, verify: bool = False) -> ScanPlan:
     """Plan for the individually chosen screenshots: the ones chosen before plus `picked`.
 
     A file counts as missing (and leaves the collection) only when its folder is still there;
@@ -166,14 +178,23 @@ def plan_individual(picked: list[Path], storage: Storage, ocr: OcrEngine | None 
                 errors.append((key, "Its folder isn't available right now"))
         except OSError as exc:
             errors.append((key, _describe(exc)))
-    plan = _plan_paths(paths, errors, storage, ocr, embedder, regions)
+    plan = _plan_paths(paths, errors, storage, ocr, embedder, regions, verify)
     plan.missing = [k for k in missing if k in members]
     plan.errors += [(k, "No longer exists") for k in missing if k not in members]
     return plan
 
 
 def _plan_paths(paths: list[Path], errors: list[tuple[str, str]], storage: Storage,
-                ocr: OcrEngine | None, embedder: Embedder | None, regions: bool) -> ScanPlan:
+                ocr: OcrEngine | None, embedder: Embedder | None, regions: bool,
+                verify: bool = False) -> ScanPlan:
+    """Sort files into new, changed, retry (needs reprocessing for another reason) and unchanged.
+
+    Size and modified time are the quick check. When they differ but the size is the same, the
+    file's SHA-256 is compared with the stored one: identical bytes (a touched or copied-back
+    file) only get their file info updated instead of being processed again. A different size
+    always means different content. With `verify`, files whose size and time look unchanged are
+    hashed too, which catches edits that kept both (files without a stored hash count as changed).
+    """
     plan = ScanPlan(errors=errors)
     plan.previous = storage.get_many([str(p) for p in paths])
     for path in paths:
@@ -186,9 +207,23 @@ def _plan_paths(paths: list[Path], errors: list[tuple[str, str]], storage: Stora
         rec = plan.previous.get(key)
         if rec is None:
             plan.new.append(path)
-        elif (rec.size, rec.mtime_ns) != (st.st_size, st.st_mtime_ns):
-            plan.changed.append(path)
-        elif needs_update(rec, ocr, embedder, regions):
+            continue
+        same_info = (rec.size, rec.mtime_ns) == (st.st_size, st.st_mtime_ns)
+        if verify or not same_info:
+            if rec.sha256 and rec.size == st.st_size:
+                try:
+                    same_content = file_sha256(path) == rec.sha256
+                except OSError as exc:
+                    plan.errors.append((key, _describe(exc)))
+                    continue
+            else:
+                same_content = False
+            if not same_content:
+                plan.changed.append(path)
+                continue
+            if not same_info:
+                plan.touched.append((path, st.st_size, st.st_mtime_ns))
+        if needs_update(rec, ocr, embedder, regions):
             plan.retry.append(path)
         else:
             plan.unchanged.append(path)
@@ -226,24 +261,37 @@ def _open_upright(data: bytes) -> Image.Image:
 
 def process_image(path: Path, config: Config, ocr: OcrEngine | None = None,
                   embedder: Embedder | None = None,
-                  previous: ImageRecord | None = None) -> ImageRecord:
+                  previous: ImageRecord | None = None, content_changed: bool = False,
+                  find_copy: Callable[[str], ImageRecord | None] | None = None) -> ImageRecord:
     """Build a fresh record for one image. Raises FileNotFoundError if it vanished.
 
-    When the file is unchanged, results that are still valid are kept and only stale ones are
-    redone; if redoing a step fails, its earlier successful result is kept (and the image is
-    marked for retry) rather than being thrown away.
+    When the content is unchanged (the same SHA-256 as `previous`; for records without a hash,
+    the same size and modified time, unless `content_changed`), results that are still valid
+    are kept and only stale ones are redone. Otherwise `find_copy(sha256)` may return a record
+    of the same content stored under another path, whose results are reused the same way. If
+    redoing a step fails, its earlier successful result is kept (and the image is marked for
+    retry) rather than being thrown away.
     """
     st = path.stat()
     rec = ImageRecord(path=str(path), size=st.st_size, mtime_ns=st.st_mtime_ns)
-    unchanged = previous is not None and (previous.size, previous.mtime_ns) == (rec.size, rec.mtime_ns)
-    if unchanged:
-        rec = dataclasses.replace(previous, path=rec.path, status="ok", error=None)
+    same_info = (previous is not None and not content_changed
+                 and (previous.size, previous.mtime_ns) == (rec.size, rec.mtime_ns))
 
     thumb_path = _thumbnail_path(config, path)
     try:
         data = path.read_bytes()
         image = _open_upright(data)
-        rec.sha256 = hashlib.sha256(data).hexdigest()  # the image's identity, independent of its path
+        sha256 = hashlib.sha256(data).hexdigest()  # the image's identity, independent of its path
+        base = None
+        if previous is not None and not content_changed and (
+                previous.sha256 == sha256 if previous.sha256 else same_info):
+            base = previous
+        elif find_copy is not None:
+            base = find_copy(sha256)
+        if base is not None:
+            rec = dataclasses.replace(base, path=rec.path, size=rec.size, mtime_ns=rec.mtime_ns,
+                                      status="ok", error=None)
+        rec.sha256 = sha256
         rec.width, rec.height = image.size
         thumb = image.copy()
         thumb.thumbnail(THUMBNAIL_SIZE)
@@ -253,10 +301,10 @@ def process_image(path: Path, config: Config, ocr: OcrEngine | None = None,
         raise
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
         reason = f"Could not open image ({exc.__class__.__name__})"
-        if unchanged and previous.status != "error":
+        if same_info and previous.status != "error":
             # Same file as before (perhaps locked right now): keep what was found earlier.
-            rec.status, rec.error = "partial", f"{reason}; showing earlier results"
-            return rec
+            return dataclasses.replace(previous, path=rec.path, status="partial",
+                                       error=f"{reason}; showing earlier results")
         remove_thumbnail(config, thumb_path)
         return ImageRecord(path=rec.path, size=rec.size, mtime_ns=rec.mtime_ns, status="error", error=reason)
 
@@ -311,7 +359,7 @@ def index_folder(folder: str | Path, storage: Storage, config: Config,
         raise NotADirectoryError(f"Folder not found: {folder}")
     key = str(folder)
     storage.save_folder(key)
-    plan = plan_scan(folder, storage, ocr, embedder, config.enable_regions)
+    plan = plan_scan(folder, storage, ocr, embedder, config.enable_regions, config.verify_content)
     return _index(key, plan, storage, config, ocr, embedder, progress, cancel)
 
 
@@ -327,7 +375,7 @@ def index_files(paths: list[str | Path], storage: Storage, config: Config,
     # Choosing a screenshot again brings it back even if it was removed from the library earlier.
     storage.restore_removed([str(p) for p in picked])
     storage.save_folder(INDIVIDUAL)
-    plan = plan_individual(picked, storage, ocr, embedder, config.enable_regions)
+    plan = plan_individual(picked, storage, ocr, embedder, config.enable_regions, config.verify_content)
     report = _index(INDIVIDUAL, plan, storage, config, ocr, embedder, progress, cancel)
     report.failed += [(str(p), "Not a PNG or JPEG image") for p in unsupported]
     return report
@@ -338,6 +386,7 @@ def refresh_folder(folder: str, storage: Storage, config: Config, ocr: OcrEngine
                    cancel: CancelFn | None = None) -> IndexReport:
     """Re-check the screenshots already in a folder (or INDIVIDUAL), without looking for new ones.
 
+    Every file is hashed, so edits that kept a file's size and modified time are found too.
     Files that changed, failed before, or were analysed with older models or settings (for
     example before labels or region embeddings existed) are processed again, reusing every
     result that is still valid. Nothing is added or removed, and no scan is recorded: a folder
@@ -350,7 +399,7 @@ def refresh_folder(folder: str, storage: Storage, config: Config, ocr: OcrEngine
                 present.append(Path(key))
         except OSError:
             continue  # unreadable right now: keep its record as it is
-    plan = _plan_paths(present, [], storage, ocr, embedder, config.enable_regions)
+    plan = _plan_paths(present, [], storage, ocr, embedder, config.enable_regions, verify=True)
     return _index(folder, plan, storage, config, ocr, embedder, progress, cancel, record_scan=False)
 
 
@@ -358,7 +407,15 @@ def _index(key: str, plan: ScanPlan, storage: Storage, config: Config, ocr: OcrE
            embedder: Embedder | None, progress: ProgressFn | None,
            cancel: CancelFn | None = None, record_scan: bool = True) -> IndexReport:
     report = IndexReport(folder=key, plan=plan)
+    for path, size, mtime_ns in plan.touched:  # same content: keep every result, record the new file info
+        storage.update_file_info(str(path), size, mtime_ns)
     storage.add_members(key, [str(p) for p in plan.unchanged])
+    changed = {str(p) for p in plan.changed}
+
+    def find_copy(sha256: str, path: str) -> ImageRecord | None:
+        found = storage.find_by_sha256(sha256, exclude=path)
+        report.copies_reused += found is not None
+        return found
 
     # Each image is saved as soon as it is processed, so an interrupted run
     # keeps its progress and the next scan picks up the rest.
@@ -372,7 +429,9 @@ def _index(key: str, plan: ScanPlan, storage: Storage, config: Config, ocr: OcrE
         if progress:
             progress(i, len(todo), path.name)
         try:
-            rec = process_image(path, config, ocr, embedder, plan.previous.get(str(path)))
+            rec = process_image(path, config, ocr, embedder, plan.previous.get(str(path)),
+                                content_changed=str(path) in changed,
+                                find_copy=lambda sha, p=str(path): find_copy(sha, p))
         except OSError as exc:
             report.failed.append((str(path), _describe(exc)))
             continue

@@ -34,6 +34,7 @@ class Config:
     ocr_languages: tuple[str, ...] = ("en",)
     enable_visual: bool = True
     enable_regions: bool = True
+    verify_content: bool = False  # hash every file on re-index, not only files whose size or time changed
     clip_model: str = "ViT-B-32"
     clip_pretrained: str = "laion2b_s34b_b79k"
     visual_threshold: float = 0.29
@@ -88,6 +89,7 @@ def load_config(index_dir: str | Path | None = None, *, create: bool = True, **o
         ),
         enable_visual=_flag("SNAPRECALL_VISUAL"),
         enable_regions=_flag("SNAPRECALL_REGIONS"),
+        verify_content=_flag("SNAPRECALL_VERIFY_CONTENT", default=False),
         clip_model=env.get("SNAPRECALL_CLIP_MODEL", Config.clip_model),
         clip_pretrained=env.get("SNAPRECALL_CLIP_PRETRAINED", Config.clip_pretrained),
         visual_threshold=float(env.get("SNAPRECALL_VISUAL_THRESHOLD", Config.visual_threshold)),
