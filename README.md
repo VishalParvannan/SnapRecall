@@ -105,7 +105,7 @@ Only SnapRecall's own data is deleted — **your screenshot files are never dele
 
 ## Copy image
 
-Select a screenshot and click **Copy image**, then paste it anywhere with Ctrl+V (⌘V on a Mac): chat apps, documents, image editors.
+In the web app, click the copy button next to a screenshot's name in the results, or select a screenshot and click **Copy image**. Then paste it anywhere with Ctrl+V (⌘V on a Mac): chat apps, documents, image editors.
 
 - The copy is the **original image at full resolution**, not the thumbnail. JPEGs are copied as PNG (lossless conversion of the decoded pixels); PNG transparency is kept. The original file is only read.
 - Copying happens **in your browser**, using the browser's Clipboard API, so the image lands on the clipboard of the device you're browsing from, even if SnapRecall runs elsewhere.
@@ -113,7 +113,7 @@ Select a screenshot and click **Copy image**, then paste it anywhere with Ctrl+V
 - **Tested:** Microsoft Edge on Windows 11. After clicking, the Windows clipboard contained the exact original pixels (verified for an opaque PNG and a semi-transparent PNG), offered as both `PNG` and a standard bitmap. A separate .NET application pasted it at full size. Chrome uses the same engine and should behave the same; Firefox (127+) and Safari support the API but haven't been tested yet.
 - Some Windows apps read only the bitmap format and show transparent areas as black; apps that accept PNG keep transparency.
 - Images whose PNG would be larger than 40 MB can't be copied from the browser; use **Open original** instead.
-- The copy button is in the detail view only. A button on every result card would mean embedding every full-size image in the results page.
+- The Streamlit interface has the copy button in the detail view only, because it would have to embed every full-size image in the results page. The web app fetches the image when you click.
 
 ## Accounts and backup (optional)
 

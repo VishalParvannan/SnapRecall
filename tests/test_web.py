@@ -214,6 +214,7 @@ def test_index_search_and_detail(guest, tmp_path):
     assert guest.get(detail["image"]).headers["content-type"] == "image/png"
     assert guest.get(detail["png"]).headers["content-type"] == "image/png"
     assert guest.get(top["thumb"]).headers["content-type"] == "image/jpeg"
+    assert top["png"] == detail["png"]  # copying from a card gives the same original-size image
 
 
 def test_pages_cover_the_whole_library_and_every_match(guest, tmp_path):

@@ -545,10 +545,19 @@ async function tick() {
 // ---- search and browsing --------------------------------------------------------------------------------------------
 function shotCard(item, withExcerpt = true) {
   const open = () => { location.hash = '#shot=' + encodeURIComponent(item.path); };
+  const copyMsg = h('div', { class: 'msg', role: 'status' });
+  const copyBtn = h('button', { class: 'copy', type: 'button', title: 'Copy image', 'aria-label': `Copy image ${item.name}`,
+    onclick: async () => {
+      await copyImage(item.png, copyBtn, copyMsg);
+      const shown = copyMsg.textContent;  // success fades from the card; a problem stays readable
+      if (copyMsg.classList.contains('ok')) setTimeout(() => { if (copyMsg.textContent === shown) copyMsg.textContent = ''; }, 4000);
+    } }, icon('copy', 16));
   return h('article', { class: 'shot' },
     h('img', { src: item.thumb, alt: '', loading: 'lazy', onclick: open, onerror: (e) => {
       e.target.replaceWith(h('div', { class: 'noimg', text: 'Preview unavailable' })); } }),
-    h('button', { class: 'name', type: 'button', title: 'View larger', text: item.name, onclick: open }),
+    h('div', { class: 'name-row' },
+      h('button', { class: 'name', type: 'button', title: 'View larger', text: item.name, onclick: open }), copyBtn),
+    copyMsg,
     h('div', { class: 'date', text: fmtDate(item.mtimeMs) + (item.copies ? ` · +${item.copies} ${item.copies === 1 ? 'copy' : 'copies'}` : '') }),
     withExcerpt && item.excerpt ? h('div', { class: 'excerpt' }, item.excerpt.map(([t, hit]) => (hit ? h('mark', { text: t }) : t))) : null);
 }
@@ -701,6 +710,7 @@ async function copyImage(url, button, message) {
   const show = (kind, text) => { message.className = `msg ${kind}`; message.textContent = text; };
   if (!window.isSecureContext) return show('error', COPY_MESSAGES.insecure());
   if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === 'undefined') return show('error', COPY_MESSAGES.unsupported());
+  const focused = document.activeElement === button;  // disabling it drops keyboard focus
   button.disabled = true; show('', '');
   try {
     // The item is built from a promise so the click still counts as the user's gesture while the PNG downloads.
@@ -717,7 +727,10 @@ async function copyImage(url, button, message) {
     if (err && err.name === 'NotAllowedError') show('error', COPY_MESSAGES.denied());
     else if (err && err.fromServer) show('error', err.message);
     else show('error', `Couldn’t copy the image (${(err && err.name) || 'unknown error'}). Try again, or use Open original.`);
-  } finally { button.disabled = false; }
+  } finally {
+    button.disabled = false;
+    if (focused && document.activeElement === document.body) button.focus({ preventScroll: true });
+  }
 }
 
 async function showDetail(path) {

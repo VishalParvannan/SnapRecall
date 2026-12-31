@@ -230,6 +230,7 @@ def card(rec: ImageRecord, copies: dict[str, list[ImageRecord]] | None = None,
     segments = excerpt(rec.ocr_text or "", terms) if terms else None
     return {
         "path": rec.path, "name": rec.name, "thumb": image_url(rec.path, "thumb", rec.mtime_ns // 10**9),
+        "png": image_url(rec.path, "png", rec.mtime_ns // 10**9),
         "mtimeMs": rec.mtime_ns // 10**6, "copies": len((copies or {}).get(rec.path, ())),
         "excerpt": [[text, hit] for text, hit in segments] if segments else None, "strong": strong,
     }
