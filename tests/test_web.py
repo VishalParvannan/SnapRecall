@@ -291,6 +291,41 @@ def test_cancel_an_indexing_run(tmp_path):
         assert client.get("/api/library").json()["folders"][0]["count"] == 1
 
 
+def start_blocked_run(client, ocr, tmp_path):
+    shots = tmp_path / "shots"
+    for i in range(3):
+        make_image(shots / f"s{i}.png", color=(220, 30, 30 + i))
+    client.post("/api/session/register", json={"username": "sam", "password": "longenough", "confirm": "longenough"})
+    # Typed differently from how the library stores it, like a pasted path.
+    client.post("/api/library/index", json={"folders": [str(shots / ".." / "shots")], "files": []})
+    assert ocr.started.wait(10)
+    return shots
+
+
+def test_removing_a_folder_stops_its_indexing_first(tmp_path):
+    ocr = BlockingOcr()
+    with make_client(tmp_path / "web", Models(ocr)) as client:
+        shots = start_blocked_run(client, ocr, tmp_path)
+        threading.Timer(0.3, ocr.proceed.set).start()  # the current screenshot finishes a little later
+        assert client.post("/api/library/forget", json={"folder": str(shots)}).status_code == 200
+        recent = wait_for_jobs(client)["recent"][0]
+        assert recent["state"] == "cancelled" and recent["problems"] == []
+        assert client.get("/api/library").json()["folders"] == []
+        library = next((tmp_path / "web" / "home" / "users").iterdir())
+        assert list((library / "thumbnails").iterdir()) == []
+
+
+def test_deleting_an_account_stops_its_indexing_first(tmp_path):
+    ocr = BlockingOcr()
+    with make_client(tmp_path / "web", Models(ocr)) as client:
+        start_blocked_run(client, ocr, tmp_path)
+        assert client.post("/api/account/delete", json={"password": "wrong"}).status_code == 400
+        assert not client.get("/api/jobs").json()["active"][0]["cancelRequested"]  # a typo stops nothing
+        threading.Timer(0.3, ocr.proceed.set).start()
+        assert client.post("/api/account/delete", json={"password": "longenough"}).status_code == 200
+        assert list((tmp_path / "web" / "home" / "users").iterdir()) == []
+
+
 def test_one_visitor_cannot_use_anothers_jobs(tmp_path):
     shots = library_folder(tmp_path)
     with make_client(tmp_path / "web") as client:

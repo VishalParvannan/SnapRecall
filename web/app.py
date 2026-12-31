@@ -388,6 +388,9 @@ def create_app(home: str | Path | None = None, models=None,
         if lib.user["kind"] != "account":
             raise HTTPException(400, "Guests have no account to delete.")
         try:
+            state.accounts.verify(lib.user["username"], body.password)  # before stopping any indexing
+            if not state.jobs.stop(str(lib.config.index_dir)):
+                raise HTTPException(409, "Indexing is still stopping. Try again in a moment.")
             state.accounts.delete(User(lib.user["id"], lib.user["username"]), body.password)
         except AccountError as exc:
             raise HTTPException(400, str(exc)) from None
@@ -471,6 +474,9 @@ def create_app(home: str | Path | None = None, models=None,
     def forget(body: FolderRef, lib: Library = Depends(library)):
         if body.folder not in [f.path for f in lib.storage.list_folders()]:
             raise HTTPException(404, "That folder isn't in your library.")
+        # A run still adding to this folder would fail, or bring the folder back.
+        if not state.jobs.stop(str(lib.config.index_dir), body.folder):
+            raise HTTPException(409, "Indexing is still stopping. Try again in a moment.")
         forget_folder(body.folder, lib.storage, lib.config)
         return {"ok": True}
 

@@ -358,7 +358,8 @@ async function forgetFolder() {
   const values = await askDialog({ title: info.individual ? 'Remove these from the library?' : 'Remove this folder from the index?',
     text: 'Only SnapRecall’s data is removed. The screenshot files stay where they are.', confirm: 'Remove', danger: true });
   if (!values) return;
-  try { await api('/api/library/forget', { method: 'POST', body: { folder: S.folder } }); await refreshLibrary(); await route(); }
+  if (S.jobs.active.length) flash('Removing the folder. If it is being indexed, that stops after the current screenshot.', 'ok');
+  try { await api('/api/library/forget', { method: 'POST', body: { folder: S.folder } }); flash(null); await refreshLibrary(); await route(); }
   catch (err) { flash(err.message); }
 }
 
@@ -382,6 +383,7 @@ async function deleteAccount() {
     text: 'This removes the search data and thumbnails from this computer. Your screenshot files stay where they are. Cloud backups aren’t affected.',
     fields: [{ name: 'password', label: 'Password', type: 'password' }], confirm: 'Delete account', danger: true });
   if (!values) return;
+  if (S.jobs.active.length) flash('Deleting the account. Indexing stops after the current screenshot.', 'ok');
   try { await api('/api/account/delete', { method: 'POST', body: { password: values.password } }); showLogin('Your account and its library were deleted.'); }
   catch (err) { flash(err.message); }
 }

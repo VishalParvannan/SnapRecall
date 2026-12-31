@@ -18,12 +18,14 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 from config import Config
 from indexer import INDIVIDUAL, IndexReport, index_files, index_folder, refresh_folder
 from storage import Storage
 
+STOP_TIMEOUT = 60.0  # seconds to wait for a cancelled run to finish its current screenshot
 KEEP_FINISHED = 20  # finished jobs remembered, for the "last run" summary
 
 
@@ -56,6 +58,14 @@ class Job:
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     cancel: threading.Event = field(default_factory=threading.Event, repr=False)
+    finished: threading.Event = field(default_factory=threading.Event, repr=False)  # nothing more is written
+
+    def covers(self, folder: str) -> bool:
+        """Whether this job indexes `folder` (as stored in the library, or INDIVIDUAL)."""
+        if folder == INDIVIDUAL:
+            return bool(self.files) or INDIVIDUAL in self.folders
+        # Requested folders are kept as typed; the indexer stores them resolved.
+        return any(f != INDIVIDUAL and str(Path(f).expanduser().resolve()) == folder for f in self.folders)
 
     @property
     def active(self) -> bool:
@@ -112,6 +122,16 @@ class IndexJobs:
         with self._lock:
             if job.state == "queued":
                 job.state, job.finished_at = "cancelled", time.time()
+                job.finished.set()
+
+    def stop(self, library: str, folder: str | None = None, timeout: float = STOP_TIMEOUT) -> bool:
+        """Cancel the library's jobs (only those indexing `folder`, if given) and wait until they have
+        stopped writing, so their data can be removed. False if one is still busy after `timeout`."""
+        jobs = [j for j in self.jobs_for(library) if j.active and (folder is None or j.covers(folder))]
+        for job in jobs:
+            self.cancel(job)
+        deadline = time.monotonic() + timeout
+        return all([job.finished.wait(max(0.0, deadline - time.monotonic())) for job in jobs])
 
     def has_active(self, library: str) -> bool:
         return any(j.active for j in self.jobs_for(library))
@@ -136,6 +156,7 @@ class IndexJobs:
                 job.finished_at = time.time()
                 if job.state in ("queued", "waiting", "running"):
                     job.state = "done"
+                job.finished.set()
                 with self._lock:
                     self._forget_old()
 
