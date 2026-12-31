@@ -216,6 +216,47 @@ def test_index_search_and_detail(guest, tmp_path):
     assert guest.get(top["thumb"]).headers["content-type"] == "image/jpeg"
 
 
+def test_pages_cover_the_whole_library_and_every_match(guest, tmp_path):
+    shots = tmp_path / "shots"
+    for i in range(75):
+        make_image(shots / f"invoice {i}.png", color=(i, 40, 200))
+    guest.post("/api/library/index", json={"folders": [str(shots)], "files": []})
+    wait_for_jobs(guest, 60)
+    for q in ("", "invoice"):
+        ask = {"q": q, "sort": "Name (Z–A)"}
+        first = guest.get("/api/search", params=ask).json()
+        second = guest.get("/api/search", params={**ask, "offset": 60}).json()
+        assert first["count"] == second["count"] == 75
+        assert (len(first["results"]), len(second["results"])) == (60, 15)
+        names = [r["name"] for r in first["results"] + second["results"]]
+        assert names == [f"invoice {i}.png" for i in range(74, -1, -1)]  # sorted as a whole, no gaps
+    assert first["strongCount"] == 75
+    assert guest.get("/api/search", params={"offset": -1}).status_code == 422
+
+
+def test_screenshots_can_be_browsed_while_indexing_runs(tmp_path):
+    class PausesOnSecond(BlockingOcr):
+        calls = 0
+
+        def extract(self, image):
+            self.calls += 1
+            return super().extract(image) if self.calls > 1 else FakeOcr.extract(self, image)
+
+    ocr, shots = PausesOnSecond(), tmp_path / "shots"
+    for i in range(3):
+        make_image(shots / f"s{i}.png", color=(220, 30, 30 + i))
+    with make_client(tmp_path / "web", Models(ocr)) as client:
+        client.post("/api/session/guest")
+        typed = str(shots / ".." / "shots")
+        started = client.post("/api/library/index", json={"folders": [typed], "files": []}).json()
+        assert started["focus"] == str(shots.resolve())  # the folder as the library lists it
+        assert ocr.started.wait(10)
+        assert client.get("/api/jobs").json()["active"]
+        assert [r["name"] for r in client.get("/api/search").json()["results"]] == ["s0.png"]
+        ocr.proceed.set()
+        wait_for_jobs(client)
+
+
 def test_only_library_files_can_be_read(guest, tmp_path):
     shots = library_folder(tmp_path)
     secret = tmp_path / "secret.png"

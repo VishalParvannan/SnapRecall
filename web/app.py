@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlencode
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -42,7 +42,7 @@ from indexer import (INDIVIDUAL, RenameError, forget_folder, remove_screenshots,
 from labels import describe_confidence
 from models import BackgroundModels
 from search import (BEST_MATCH, SORT_OPTIONS, excerpt, filter_by_date, group_duplicates, identical_copies,
-                    query_terms, same_image, search, similar, sort_records)
+                    query_terms, same_image, search, similar, sort_records, strong_first)
 from storage import ImageRecord, Storage
 
 STATIC = Path(__file__).parent / "static"
@@ -51,7 +51,7 @@ COOKIE = "sr_session"
 # A guest tab silent for this long was closed. An open one checks in every second, but browsers slow
 # hidden tabs to about one request a minute, so this allows for two missed check-ins.
 GUEST_ACTIVE_SECONDS = 150
-BROWSE_LIMIT = 60
+PAGE_SIZE = 60  # screenshots per page of the grid; "Load more" asks for the next page
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 CSP = ("default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -239,6 +239,14 @@ def open_file(path: str) -> None:
         subprocess.Popen(["open", path])
     else:
         subprocess.Popen(["xdg-open", path])
+
+
+def resolved(folder: str) -> str:
+    """A folder as the library stores it (a pasted path may be written differently)."""
+    try:
+        return str(Path(folder).expanduser().resolve())
+    except (OSError, ValueError, RuntimeError):
+        return folder  # the indexing run reports what is wrong with it
 
 
 def ocr_quality(confidence: float | None) -> str | None:
@@ -435,8 +443,9 @@ def create_app(home: str | Path | None = None, models=None,
     def index(body: IndexRequest, lib: Library = Depends(library)):
         if not body.folders and not body.files:
             raise HTTPException(400, "Choose a folder or some screenshots to add.")
-        job = state.jobs.submit(lib.storage, lib.config, body.folders, body.files)
-        return job.snapshot()
+        folders = [resolved(f) for f in body.folders]
+        job = state.jobs.submit(lib.storage, lib.config, folders, body.files)
+        return {**job.snapshot(), "focus": folders[0] if folders else INDIVIDUAL}
 
     @app.post("/api/library/reindex", status_code=202)
     def reindex(body: FolderRef, lib: Library = Depends(library)):
@@ -506,7 +515,10 @@ def create_app(home: str | Path | None = None, models=None,
     # ---- browsing and search -----------------------------------------------------------
     @app.get("/api/search")
     def find(q: str = "", folder: str = ALL_FOLDERS, when: str = "any", start: str | None = None,
-             end: str | None = None, sort: str = BEST_MATCH, lib: Library = Depends(library)):
+             end: str | None = None, sort: str = BEST_MATCH, offset: int = Query(0, ge=0),
+             limit: int = Query(PAGE_SIZE, ge=1), lib: Library = Depends(library)):
+        """One page of results (or of the library, without a query). `count` is the number of
+        screenshots on all pages. Strong matches come before the less likely ones."""
         visible = lib.records(folder)
         if not visible:
             return {"state": "empty", "results": [], "count": 0, "hidden": 0}
@@ -520,18 +532,18 @@ def create_app(home: str | Path | None = None, models=None,
         sort = sort if sort in SORT_OPTIONS else BEST_MATCH
         m = state.models
         if q.strip():
-            response = search(q, pool, m.embedder, visual_threshold=lib.config.visual_threshold,
+            response = search(q, pool, m.embedder, limit=len(pool), visual_threshold=lib.config.visual_threshold,
                               text_model=m.text_model, meaning_threshold=lib.config.meaning_threshold)
-            strong = {r.record.path: r.strong for r in response.results}
-            shown = sort_records([r.record for r in response.results], sort)
+            found = strong_first(response.results, sort)
             terms = query_terms(q)
-            return {"state": "results" if shown else "no-match", "weak": response.weak,
-                    "notice": response.notice, "hidden": hidden, "count": len(shown),
-                    "results": [card(r, copies, terms, strong.get(r.path)) for r in shown]}
+            return {"state": "results" if found else "no-match", "weak": response.weak,
+                    "notice": response.notice, "hidden": hidden, "count": len(found),
+                    "strongCount": sum(r.strong for r in found),
+                    "results": [card(r.record, copies, terms, r.strong) for r in found[offset:offset + limit]]}
         order = "Date modified (newest)" if sort == BEST_MATCH else sort
-        shown = sort_records(pool, order)[:BROWSE_LIMIT]
-        return {"state": "browse", "order": order, "hidden": hidden, "count": len(shown),
-                "total": len(pool), "results": [card(r, copies) for r in shown]}
+        shown = sort_records(pool, order)[offset:offset + limit]
+        return {"state": "browse", "order": order, "hidden": hidden, "count": len(pool),
+                "results": [card(r, copies) for r in shown]}
 
     @app.get("/api/detail")
     def detail(path: str, folder: str = ALL_FOLDERS, lib: Library = Depends(library)):

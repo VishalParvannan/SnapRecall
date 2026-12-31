@@ -328,6 +328,14 @@ def sort_records(records: list[ImageRecord], order: str) -> list[ImageRecord]:
     return list(records)
 
 
+def strong_first(results: list[SearchResult], order: str = BEST_MATCH) -> list[SearchResult]:
+    """Strong matches, then the less likely ones, each group in the chosen order, so sorting by
+    name (say) never buries the strong matches among the rest."""
+    by_path = {r.record.path: r for r in results}
+    ordered = [by_path[rec.path] for rec in sort_records([r.record for r in results], order)]
+    return [r for r in ordered if r.strong] + [r for r in ordered if not r.strong]
+
+
 @dataclass
 class SimilarResult:
     record: ImageRecord

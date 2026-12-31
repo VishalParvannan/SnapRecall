@@ -4,6 +4,7 @@
 
 const ALL = '__all__';
 const INDIVIDUAL = 'snaprecall:individual';
+const PAGE = 60;  // screenshots per page of the grid
 
 // ---- small helpers -----------------------------------------------------------------------
 function h(tag, props, ...kids) {
@@ -121,13 +122,14 @@ const S = {
   session: null, library: null, folder: ALL, q: '', when: 'any', start: '', end: '', sort: 'Best match',
   result: null, searchSeq: 0, jobs: { active: [], recent: [] }, dismissed: new Set(), loadedAt: Date.now(),
   focusFolder: null, notice: null, detailPath: null, tick: 0, timer: null,
+  cards: new Map(), loadingMore: false, live: { seen: '', next: 0, busy: false }, sidebarShape: '',
 };
 const app = () => document.getElementById('app');
 
 // ---- login -----------------------------------------------------------------------------------------
 function showLogin(notice) {
   clearInterval(S.timer);
-  S.timer = null; S.library = null; S.result = null; S.jobs = { active: [], recent: [] };
+  S.timer = null; S.library = null; S.result = null; S.cards = new Map(); S.jobs = { active: [], recent: [] };
   const features = [
     ['search', 'Search by memory', 'Type words that were on screen, or describe what it looked like.'],
     ['lock', 'Stays on this computer', 'Screenshots are indexed locally. Nothing is uploaded unless you turn on backup for a folder.'],
@@ -230,13 +232,17 @@ function buildShell() {
       h('div', { id: 'jobs' }), h('div', { id: 'notice' }), h('div', { id: 'content' }))));
 }
 
-async function refreshLibrary() {
+async function refreshLibrary(live = false) {
   S.library = await api('/api/library');
   const known = S.library.folders.map((f) => f.path);
   if (S.focusFolder && known.includes(S.focusFolder)) { S.folder = S.focusFolder; S.focusFolder = null; }
   if (S.folder !== ALL && !known.includes(S.folder)) S.folder = known.length ? known[0] : ALL;
   if (S.folder === ALL && known.length === 1) S.folder = known[0];
-  renderSidebar();
+  // While indexing, this runs every few seconds: rebuild the sidebar only if something it shows changed,
+  // so an open menu isn't closed under the pointer.
+  const shape = JSON.stringify([S.folder, S.library.folders.map((f) => f.path), S.library.removedCount, S.library.canClaimLegacy]);
+  if (!live || shape !== S.sidebarShape) renderSidebar();
+  S.sidebarShape = shape;
 }
 
 function currentInfo() { return S.library.folders.find((f) => f.path === S.folder) || null; }
@@ -253,6 +259,7 @@ function renderSidebar() {
   } }, options.map((p) => h('option', { value: p, text: folderLabel(p), selected: p === S.folder })));
   const models = S.session.models;
   const state = (on) => (on ? 'on' : models.loading ? 'starting…' : 'off');
+  const settingsOpen = !!document.querySelector('details.settings[open]');
   fill(document.getElementById('sidebar'),
     h('div', { class: 'brand' }, h('img', { src: '/static/icon.svg', width: 28, height: 28, alt: '' }), 'SnapRecall'),
     h('div', { class: 'user' },
@@ -270,7 +277,7 @@ function renderSidebar() {
     known.length ? h('button', { class: 'btn block', type: 'button', onclick: () => reindex(),
       disabled: S.jobs.active.length > 0 }, icon('refresh', 16), `Re-index ${scope}`) : null,
     h('div', { class: 'section-label', text: 'Preferences' }),
-    h('details', { class: 'settings' }, h('summary', { text: 'Settings' }), h('div', {},
+    h('details', { class: 'settings', open: settingsOpen }, h('summary', { text: 'Settings' }), h('div', {},
       h('div', { class: 'muted small', text: 'Index location' }), h('div', { class: 'code', text: lib.indexDir }),
       h('div', { class: 'muted small', text: 'Set SNAPRECALL_HOME to change where accounts and libraries are kept.' }),
       h('div', { class: 'muted small', text: `Text recognition: ${state(models.ocr)} · Visual search: ${state(models.visual)} · Meaning: ${state(models.textMeaning)}` }),
@@ -299,11 +306,10 @@ function flash(message, kind = 'error') {
 
 async function startIndex(body) {
   try {
-    await api('/api/library/index', { method: 'POST', body });
-    if (body.folders.length) S.focusFolder = body.folders[0];
-    else if (body.files.length) S.focusFolder = INDIVIDUAL;
+    S.focusFolder = (await api('/api/library/index', { method: 'POST', body })).focus;
     await refreshJobs();
     await refreshLibrary();
+    if (!S.detailPath) await runSearch();
   } catch (err) { flash(err.message); }
 }
 
@@ -404,9 +410,26 @@ async function refreshJobs() {
   if (changed) renderJobs();
   if (wasActive && !jobs.active.length) {
     await refreshLibrary();
-    if (!S.detailPath) runSearch();
-  }
+    if (!S.detailPath) runSearch({ live: true });
+  } else if (jobs.active.length) showIndexed();
   if (changed && wasActive !== jobs.active.length > 0) renderSidebar();
+}
+
+// While indexing runs, add finished screenshots to the grid. Slow libraries are refreshed less often,
+// so this never takes more than a small share of the time.
+async function showIndexed() {
+  const live = S.live, seen = S.jobs.active.map((j) => [j.id, j.state, j.target, j.done].join()).join('|');
+  if (live.busy || seen === live.seen || Date.now() < live.next || document.hidden || S.detailPath || S.loadingMore) return;
+  live.busy = true;
+  const started = Date.now();
+  try {
+    await refreshLibrary(true);
+    if (!S.detailPath && !S.loadingMore) await runSearch({ live: true });
+    live.seen = seen;
+  } catch { /* tried again on the next tick */ } finally {
+    live.next = Date.now() + Math.max(3000, 5 * (Date.now() - started));
+    live.busy = false;
+  }
 }
 
 function jobCard(job) {
@@ -425,7 +448,9 @@ function jobCard(job) {
       h('button', { class: 'btn', type: 'button', disabled: job.cancelRequested, text: job.cancelRequested ? 'Stopping…' : 'Cancel',
         onclick: () => api(`/api/jobs/${job.id}/cancel`, { method: 'POST' }).then(refreshJobs).catch((e) => flash(e.message)) })),
     bar, line,
-    job.state === 'running' ? h('div', { class: 'muted small', text: 'You can keep searching while this runs, or close this window and open it again later.' }) : null);
+    job.state === 'running' ? h('div', { class: 'muted small', text: S.library && S.library.guest
+      ? 'You can keep searching while this runs. Keep this window open: closing it ends the guest session.'
+      : 'You can keep searching while this runs, or close this window and open it again later.' }) : null);
   // Progress changes every second, so it is updated in place: replacing the card would also replace
   // the Cancel button under the pointer and could swallow a click on it.
   card.update = (next) => {
@@ -492,27 +517,78 @@ function emptyState(iconName, title, text, action) {
   return h('div', { class: 'empty' }, h('div', { class: 'ic' }, icon(iconName, 28)), h('h3', { text: title }), h('div', { text }), action || null);
 }
 
-async function runSearch() {
+const searchUrl = (offset, limit) => '/api/search?' + new URLSearchParams({ q: S.q.trim(), folder: S.folder,
+  when: S.when, start: S.start, end: S.end, sort: S.sort, offset, limit });
+
+// `live` refreshes what is on screen while indexing: it keeps the pages already loaded and the scroll
+// position, and leaves the results alone if it fails.
+async function runSearch({ live = false } = {}) {
   const seq = ++S.searchSeq;
   if (!S.library) return;
   if (!S.library.folders.length) return renderResults();
-  const params = new URLSearchParams({ q: S.q.trim(), folder: S.folder, when: S.when, start: S.start, end: S.end, sort: S.sort });
   try {
-    const result = await api('/api/search?' + params);
+    const result = await api(searchUrl(0, live && S.result ? Math.max(PAGE, S.result.results.length) : PAGE));
     if (seq !== S.searchSeq) return;
     S.result = result;
   } catch (err) {
     if (err.status === 401) return showLogin(err.message);
+    if (live || seq !== S.searchSeq) return;
     S.result = { state: 'error', message: err.message, results: [] };
   }
-  renderResults();
+  renderResults(live);
 }
 
-function renderResults() {
+async function loadMore(event) {
+  const seq = S.searchSeq, shown = S.result.results;
+  event.target.disabled = true;
+  event.target.textContent = 'Loading…';
+  S.loadingMore = true;
+  try {
+    const page = await api(searchUrl(shown.length, PAGE));
+    if (seq !== S.searchSeq) return;  // a new search replaced these results
+    const known = new Set(shown.map((item) => item.path));  // indexing may have shifted the pages
+    const added = page.results.filter((item) => !known.has(item.path));
+    S.result = { ...page, results: [...shown, ...added] };
+    renderResults(true);
+    const next = added.length && S.cards.get(cardKey(added[0]));
+    if (next) next.querySelector('.name').focus({ preventScroll: true });  // the button moved: continue from the new ones
+  } catch (err) {
+    if (err.status === 401) return showLogin(err.message);
+    flash(err.message);
+    renderResults(true);
+  } finally { S.loadingMore = false; }
+}
+
+const cardKey = (item) => JSON.stringify(item);
+
+// Cards that didn't change are reused, so refreshing doesn't reload their thumbnails.
+function gridOf(items, cards) {
+  return h('div', { class: 'grid' }, items.map((item) => {
+    const key = cardKey(item), card = S.cards.get(key) || shotCard(item);
+    cards.set(key, card);
+    return card;
+  }));
+}
+
+// Remember what the user is looking at and the focused element; the returned function puts both back
+// after the content was replaced. Call it before building the new grid, which takes the reused cards.
+function holdPlace(box) {
+  const focused = box.contains(document.activeElement) ? document.activeElement : null;
+  const anchor = window.scrollY > 0 ? [...box.querySelectorAll('.shot')].find((el) => el.getBoundingClientRect().bottom > 0) : null;
+  const top = anchor && anchor.getBoundingClientRect().top;
+  return () => {
+    if (anchor && anchor.isConnected) window.scrollBy(0, anchor.getBoundingClientRect().top - top);
+    if (focused && focused.isConnected) focused.focus({ preventScroll: true });
+  };
+}
+
+function renderResults(keepPlace = false) {
   const box = document.getElementById('content');
   if (!box || S.detailPath) return;
   const info = currentInfo(), lib = S.library, r = S.result;
-  if (!lib.folders.length) {
+  const indexing = S.jobs.active.length > 0;
+  const restorePlace = keepPlace ? holdPlace(box) : () => {};
+  if (!lib.folders.length && !indexing) {
     return box.replaceChildren(emptyState('folder', 'Find any screenshot by describing it',
       'Add a folder of screenshots, or pick individual screenshots, to get started. They stay on this computer.' +
       (lib.guest ? ' As a guest, this library is deleted when you close this window.' : ''),
@@ -528,8 +604,12 @@ function renderResults() {
     h('div', { class: 'status' }, status.flatMap((s, i) => (i ? [h('span', { class: 'dot', text: '•' }), s] : [s])))];
   if (info && info.scanComplete === false) header.push(h('div', { class: 'banner warn' }, 'The last scan couldn’t read everything in this folder. Try re-indexing.'));
   const body = [];
-  if (!r) body.push(h('div', { class: 'muted', text: 'Loading…' }));
+  const waiting = () => emptyState('image', 'Your screenshots will appear here', 'Each one shows up as soon as it has been indexed.');
+  const cards = new Map();
+  if (!lib.folders.length) body.push(waiting());
+  else if (!r) body.push(h('div', { class: 'muted', text: 'Loading…' }));
   else if (r.state === 'error') body.push(h('div', { class: 'banner error' }, r.message));
+  else if (r.state === 'empty' && indexing) body.push(waiting());
   else if (r.state === 'empty') body.push(emptyState('inbox', 'No screenshots here yet', 'Add PNG or JPEG files to this folder, then re-index it from the sidebar.'));
   else if (r.state === 'no-dates') body.push(emptyState('search', 'No screenshots from this time', 'Choose a wider date range, or Any time to see everything.'));
   else if (r.state === 'no-match') body.push(emptyState('search', 'No matching screenshots', 'Try different or fewer words, or a wider date range.'));
@@ -538,12 +618,21 @@ function renderResults() {
     const range = S.when === 'any' ? '' : ` · ${document.getElementById('when').selectedOptions[0].text.toLowerCase()}`;
     if (r.notice) body.push(h('div', { class: 'banner warn', role: 'status' }, r.notice));
     if (r.weak) body.push(h('div', { class: 'banner', role: 'status' }, 'No strong matches. These are the closest screenshots, but they may not be what you’re looking for.'));
-    body.push(S.q.trim()
-      ? h('p', { class: 'count' }, h('b', { text: String(r.count) }), ` result${r.count === 1 ? '' : 's'} for “${S.q.trim()}”${range}${hidden}`)
-      : h('p', { class: 'count', text: (r.order === 'Date modified (newest)' ? 'Newest screenshots' : `Sorted by ${r.order}`) + range + hidden }));
-    body.push(h('div', { class: 'grid' }, r.results.map((item) => shotCard(item))));
+    const strong = r.results.filter((item) => item.strong), rest = r.results.filter((item) => !item.strong);
+    if (r.state === 'results') {
+      const what = r.weak ? (r.count === 1 ? 'possible result' : 'possible results') : (r.strongCount === 1 ? 'strong match' : 'strong matches');
+      body.push(h('p', { class: 'count' }, h('b', { text: String(r.weak ? r.count : r.strongCount) }), ` ${what} for “${S.q.trim()}”${range}${hidden}`));
+    } else body.push(h('p', { class: 'count', text: (r.order === 'Date modified (newest)' ? 'Newest screenshots' : `Sorted by ${r.order}`) + range + hidden }));
+    if (strong.length) body.push(gridOf(strong, cards));
+    if (strong.length && rest.length) body.push(h('h2', { class: 'group' }, 'Less likely', h('span', { class: 'muted small', text: `${r.count - r.strongCount} weaker ${r.count - r.strongCount === 1 ? 'match' : 'matches'}` })));
+    if (rest.length) body.push(gridOf(rest, cards));
+    if (r.count > r.results.length) body.push(h('div', { class: 'more' },
+      h('button', { class: 'btn', type: 'button', text: 'Load more', onclick: loadMore }),
+      h('div', { class: 'muted small', text: `Showing ${r.results.length} of ${r.count}` })));
   }
+  S.cards = cards;
   box.replaceChildren(...header, ...body);
+  restorePlace();
 }
 
 // ---- detail view ---------------------------------------------------------------------------------------------------------

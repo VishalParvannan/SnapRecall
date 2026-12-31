@@ -295,3 +295,14 @@ def test_query_vectors_are_remembered_per_model():
     b = Counting("model-b")
     search_module.query_vectors(b, "red button")
     assert b.text_calls == 2  # another model doesn't reuse a's vectors
+
+
+def test_strong_matches_come_first_in_every_order():
+    from search import SearchResult, strong_first
+    results = [SearchResult(ImageRecord(path=f"/s/{name}.png", size=1, mtime_ns=1), score, strong=strong)
+               for name, score, strong in (("c", 4, False), ("d", 3, True), ("a", 2, False), ("b", 1, True))]
+
+    def order(*args):
+        return [r.record.name[0] for r in strong_first(results, *args)]
+    assert order() == ["d", "b", "c", "a"]  # relevance order within each group
+    assert order("Name (A–Z)") == ["b", "d", "a", "c"]
