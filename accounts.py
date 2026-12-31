@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -127,14 +128,17 @@ class LocalAccounts:
         if len(password) < MIN_PASSWORD:
             raise AccountError(f"Use a password of at least {MIN_PASSWORD} characters.")
         salt, pw_hash, kdf = passwords.new_hash(password)
+        # Random, because the id names the library folder: SQLite would give a deleted account's id
+        # to the next one, and anything left of the old account would lead to the new library.
+        user_id = secrets.randbelow(2**53 - 1) + 1
         try:
             with self._connect() as conn:
-                cur = conn.execute(
-                    "INSERT INTO users (username, salt, pw_hash, created_at, kdf) VALUES (?, ?, ?, ?, ?)",
-                    (username, salt, pw_hash, time.time(), kdf))
+                conn.execute(
+                    "INSERT INTO users (id, username, salt, pw_hash, created_at, kdf) VALUES (?, ?, ?, ?, ?, ?)",
+                    (user_id, username, salt, pw_hash, time.time(), kdf))
         except sqlite3.IntegrityError:
             raise AccountError("That username is already taken on this computer.") from None
-        user = User(cur.lastrowid, username)
+        user = User(user_id, username)
         self.user_dir(user).mkdir(parents=True, exist_ok=True)
         return user
 

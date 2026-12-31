@@ -142,6 +142,20 @@ def test_delete_account_needs_the_password(client):
     assert client.post("/api/session/login", json={"username": "sam", "password": "longenough"}).status_code == 401
 
 
+def test_deleting_an_account_signs_it_out_everywhere(client, tmp_path):
+    ann = {"username": "ann", "password": "longenough", "confirm": "longenough"}
+    client.post("/api/session/register", json=ann)
+    other = TestClient(client.app, base_url="http://127.0.0.1", headers={"X-Requested-With": "SnapRecall"})
+    assert other.post("/api/session/login", json=ann).status_code == 200
+    assert client.post("/api/account/delete", json={"password": "longenough"}).status_code == 200
+    assert other.get("/api/library").status_code == 401
+
+    client.post("/api/session/register", json={**ann, "username": "bob"})
+    client.post("/api/library/index", json={"folders": [str(library_folder(tmp_path))], "files": []})
+    wait_for_jobs(client)
+    assert other.get("/api/search").status_code == 401  # never sees the next account's screenshots
+
+
 def test_guest_library_is_temporary(client, tmp_path):
     client.post("/api/session/guest")
     assert client.get("/api/library").json()["guest"] is True

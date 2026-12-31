@@ -127,6 +127,13 @@ class AppState:
             self.drop_library(session.user["dir"])
             self.guests.delete(Path(session.user["dir"]))
 
+    def end_account_sessions(self, user_id: int) -> None:
+        """Sign an account out everywhere (used when it is deleted)."""
+        with self.lock:
+            for token in [t for t, s in self.sessions.items()
+                          if s.user and s.user["kind"] == "account" and s.user["id"] == user_id]:
+                self.sessions.pop(token)
+
     def drop_library(self, directory: str) -> None:
         with self.lock:
             self.libraries.pop(directory, None)
@@ -375,17 +382,15 @@ def create_app(home: str | Path | None = None, models=None,
         return {"ok": True}
 
     @app.post("/api/account/delete")
-    def delete_account(body: Password, request: Request, response: Response, lib: Library = Depends(library)):
+    def delete_account(body: Password, response: Response, lib: Library = Depends(library)):
         if lib.user["kind"] != "account":
             raise HTTPException(400, "Guests have no account to delete.")
         try:
             state.accounts.delete(User(lib.user["id"], lib.user["username"]), body.password)
         except AccountError as exc:
             raise HTTPException(400, str(exc)) from None
+        state.end_account_sessions(lib.user["id"])
         state.drop_library(lib.user["dir"])
-        token, _ = session_of(request)
-        with state.lock:
-            state.sessions.pop(token, None)
         response.delete_cookie(COOKIE, path="/")
         return {"ok": True}
 

@@ -53,6 +53,14 @@ def test_delete_account_keeps_screenshots(tmp_path):
         acc.verify("sam", "correct horse")
 
 
+def test_a_deleted_accounts_id_is_not_reused(tmp_path):
+    acc = LocalAccounts(tmp_path)
+    ann = acc.create("ann", "correct horse")
+    acc.delete(ann, "correct horse")
+    bob = acc.create("bob", "correct horse")
+    assert bob.id != ann.id and acc.user_dir(bob) != acc.user_dir(ann)
+
+
 def test_claim_legacy_library(tmp_path):
     home, shots = tmp_path / "home", tmp_path / "shots"
     make_image(shots / "a.png")
