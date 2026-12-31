@@ -122,7 +122,7 @@ const S = {
   session: null, library: null, folder: ALL, q: '', when: 'any', start: '', end: '', sort: 'Best match',
   result: null, searchSeq: 0, jobs: { active: [], recent: [] }, dismissed: new Set(), loadedAt: Date.now(),
   focusFolder: null, notice: null, detailPath: null, tick: 0, timer: null,
-  cards: new Map(), loadingMore: false, live: { seen: '', next: 0, busy: false }, sidebarShape: '',
+  cards: new Map(), loadingMore: false, live: { seen: '', next: 0, busy: false }, sidebarShape: '', watchShape: '', newestRun: '',
 };
 const app = () => document.getElementById('app');
 
@@ -276,6 +276,7 @@ function renderSidebar() {
     h('button', { class: 'btn ghost block small', type: 'button', onclick: addByPath, text: 'Or paste a folder path…' }),
     known.length ? h('button', { class: 'btn block', type: 'button', onclick: () => reindex(),
       disabled: S.jobs.active.length > 0 }, icon('refresh', 16), `Re-index ${scope}`) : null,
+    h('div', { id: 'watch' }),
     h('div', { class: 'section-label', text: 'Preferences' }),
     h('details', { class: 'settings', open: settingsOpen }, h('summary', { text: 'Settings' }), h('div', {},
       h('div', { class: 'muted small', text: 'Index location' }), h('div', { class: 'code', text: lib.indexDir }),
@@ -292,6 +293,38 @@ function renderSidebar() {
       info ? h('button', { class: 'btn block', type: 'button', onclick: forgetFolder,
         text: info.individual ? 'Remove these from the library' : 'Remove folder from index' }) : null,
       !guest ? h('button', { class: 'btn danger block', type: 'button', onclick: deleteAccount, text: 'Delete this account…' }) : null)));
+  renderWatch();
+}
+
+// The switch for automatic indexing, and what it is doing right now.
+function renderWatch() {
+  const box = document.getElementById('watch'), watch = S.jobs.watch;
+  S.watchShape = JSON.stringify(watch);
+  if (!box || !S.library) return;
+  if (!watch || !S.library.folders.some((f) => !f.individual)) return box.replaceChildren();
+  const focused = box.contains(document.activeElement);
+  const by = (state) => watch.folders.filter((f) => f.state === state);
+  const lines = [];
+  if (!watch.on) lines.push('Off. Use Re-index to add new screenshots.');
+  else {
+    const n = by('watching').length;
+    if (n) lines.push(`Watching ${plural(n, 'folder', 'folders')}`);
+    else if (!watch.folders.length) lines.push('Starting…');
+    by('unreachable').forEach((f) => lines.push(`Can’t reach ${folderLabel(f.path)} right now`));
+    by('unfinished').forEach((f) => lines.push(`${folderLabel(f.path)} isn’t fully indexed yet. Re-index it to start watching.`));
+    by('watching').filter((f) => f.waiting).forEach((f) => lines.push(
+      `${plural(f.waiting, 'screenshot', 'screenshots')} in ${folderLabel(f.path)} not indexed. Re-index to add ${f.waiting === 1 ? 'it' : 'them'}.`));
+  }
+  const input = h('input', { type: 'checkbox', role: 'switch', checked: watch.on, 'aria-describedby': 'watch-status', onchange: async () => {
+    input.disabled = true;
+    try { S.jobs.watch = await api('/api/library/watch', { method: 'POST', body: { on: input.checked } }); }
+    catch (err) { flash(err.message); }
+    renderWatch();
+  } });
+  box.replaceChildren(h('label', { class: 'check switch' }, input, 'Add new screenshots automatically'),
+    h('div', { id: 'watch-status', class: 'muted small', role: 'status' }, lines.map((line, i) => h('div', {},
+      i === 0 && watch.on && by('watching').length ? h('span', { class: 'live' }) : null, line))));
+  if (focused) input.focus();
 }
 
 // ---- library actions ------------------------------------------------------------------------------------
@@ -408,7 +441,12 @@ async function refreshJobs() {
   const changed = JSON.stringify(jobs) !== JSON.stringify(S.jobs);
   S.jobs = jobs;
   if (changed) renderJobs();
-  if (wasActive && !jobs.active.length) {
+  if (JSON.stringify(jobs.watch) !== S.watchShape) renderWatch();
+  // A short automatic run can start and finish between two checks, so look for a new finished run too.
+  const newest = jobs.recent.length ? jobs.recent[0].id : '';
+  const finished = S.timer && newest !== S.newestRun;
+  S.newestRun = newest;
+  if (!jobs.active.length && (wasActive || finished)) {
     await refreshLibrary();
     if (!S.detailPath) runSearch({ live: true });
   } else if (jobs.active.length) showIndexed();
@@ -438,7 +476,7 @@ function jobCard(job) {
   if (job.state === 'queued') title = 'Waiting for another indexing run to finish…';
   else if (job.state === 'waiting') { title = 'Getting text recognition and visual search ready…'; detail = 'This takes a few seconds after SnapRecall starts.'; }
   else {
-    title = `${job.refresh ? 'Refreshing' : 'Indexing'} ${job.target ? folderLabel(job.target) : 'screenshots'}${many}`;
+    title = `${job.automatic ? 'Adding new screenshots from' : job.refresh ? 'Refreshing' : 'Indexing'} ${job.target ? folderLabel(job.target) : 'screenshots'}${many}`;
     detail = job.total ? `${job.done} of ${job.total} · ${job.current || 'finishing…'}` : 'Looking for new and changed screenshots…';
   }
   const bar = job.state === 'running' && job.total ? h('progress', { max: job.total, value: job.done, 'aria-label': 'Indexing progress' }) : null;
@@ -485,7 +523,9 @@ function renderJobs() {
     return;
   }
   renderedJobs = shape;
-  const recent = S.jobs.recent.filter((j) => !S.dismissed.has(j.id) && j.finishedAt && j.finishedAt * 1000 > S.loadedAt - 30 * 60 * 1000);
+  // Automatic runs are quiet unless something went wrong: the new screenshots simply appear.
+  const quiet = (j) => j.automatic && j.state === 'done' && !j.problems.length && !j.failed.length;
+  const recent = S.jobs.recent.filter((j) => !quiet(j) && !S.dismissed.has(j.id) && j.finishedAt && j.finishedAt * 1000 > S.loadedAt - 30 * 60 * 1000);
   box.replaceChildren(...S.jobs.active.map(jobCard), ...(S.jobs.active.length ? [] : recent.slice(0, 1).map(finishedBanner)));
 }
 

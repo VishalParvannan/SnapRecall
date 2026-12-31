@@ -39,9 +39,9 @@ class BlockingOcr(FakeOcr):
         return super().extract(image)
 
 
-def make_client(tmp_path, models=None, picker=lambda start: []):
+def make_client(tmp_path, models=None, picker=lambda start: [], watch_seconds=None):
     models = models or Models(FakeOcr({"red": "invoice total", "blue": "hello world"}), FakeEmbedder())
-    app = create_app(home=tmp_path / "home", models=models, picker=picker)
+    app = create_app(home=tmp_path / "home", models=models, picker=picker, watch_seconds=watch_seconds)
     client = TestClient(app, base_url="http://127.0.0.1")
     client.headers.update({"X-Requested-With": "SnapRecall"})
     return client
@@ -377,7 +377,8 @@ def test_one_visitor_cannot_use_anothers_jobs(tmp_path):
         client.post("/api/session/register", json={"username": "bob", "password": "longenough", "confirm": "longenough"})
         assert client.get("/api/library").json()["folders"] == []
         assert client.post(f"/api/jobs/{job['id']}/cancel").status_code == 404
-        assert client.get("/api/jobs").json() == {"active": [], "recent": []}
+        jobs = client.get("/api/jobs").json()
+        assert jobs["active"] == jobs["recent"] == jobs["watch"]["folders"] == []
 
 
 # ---- refreshing and taking over the earlier library ------------------------------------
@@ -450,3 +451,36 @@ def test_signing_out_frees_the_library_unless_another_window_uses_it(client):
     assert len(libraries) == 1
     other.post("/api/session/logout")
     assert not libraries
+
+
+def test_new_screenshots_are_added_automatically_and_can_be_switched_off(tmp_path):
+    def appears(client, count, seconds=10):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if client.get("/api/search").json()["count"] == count:
+                return True
+            time.sleep(0.05)
+        return False
+
+    shots = tmp_path / "shots"
+    make_image(shots / "a.png")
+    with make_client(tmp_path / "web", watch_seconds=0.05) as client:
+        client.post("/api/session/register", json={"username": "ann", "password": "longenough", "confirm": "longenough"})
+        client.post("/api/library/index", json={"folders": [str(shots)], "files": []})
+        wait_for_jobs(client)
+        assert client.get("/api/jobs").json()["watch"]["on"] is True
+        make_image(shots / "sub" / "b.png", color=(30, 60, 220))
+        assert appears(client, 2)
+        assert wait_for_jobs(client)["recent"][0]["automatic"] is True
+
+        assert client.post("/api/library/watch", json={"on": False}).json() == {"on": False, "folders": []}
+        make_image(shots / "c.png", color=(30, 220, 30))
+        assert not appears(client, 3, seconds=0.7)
+        client.post("/api/session/logout")
+        client.post("/api/session/login", json={"username": "ann", "password": "longenough"})
+        assert client.get("/api/jobs").json()["watch"]["on"] is False  # remembered
+        client.post("/api/library/watch", json={"on": True})
+        assert appears(client, 3)
+        wait_for_jobs(client)
+        assert client.post("/api/account/delete", json={"password": "longenough"}).status_code == 200
+        assert list((tmp_path / "web" / "home" / "users").iterdir()) == []

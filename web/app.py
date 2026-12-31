@@ -44,6 +44,7 @@ from models import BackgroundModels
 from search import (BEST_MATCH, SORT_OPTIONS, excerpt, filter_by_date, group_duplicates, identical_copies,
                     query_terms, same_image, search, similar, sort_records, strong_first)
 from storage import ImageRecord, Storage
+from watcher import WATCH_SECONDS, FolderWatcher
 
 STATIC = Path(__file__).parent / "static"
 ALL_FOLDERS = "__all__"
@@ -88,6 +89,10 @@ class FolderRef(BaseModel):
     folder: str | None = None
 
 
+class WatchRequest(BaseModel):
+    on: bool
+
+
 class PickRequest(BaseModel):
     start: str | None = None
 
@@ -108,6 +113,7 @@ class AppState:
         self.accounts.cache_dir.mkdir(exist_ok=True)
         self.models = models
         self.jobs = IndexJobs(models)
+        self.watcher = FolderWatcher(self.jobs, self.open_libraries)
         self.picker = picker
         self.sessions: dict[str, Session] = {}
         self.libraries: dict[str, tuple[Config, Storage]] = {}
@@ -129,7 +135,8 @@ class AppState:
             if directory and not any(s.user and s.user["dir"] == directory for s in self.sessions.values()):
                 self.libraries.pop(directory, None)  # nobody uses it now: free the records it keeps in memory
         if directory and session.user["kind"] == "guest":
-            self.guests.delete(Path(directory))
+            with self.watcher.lock:
+                self.guests.delete(Path(directory))
 
     def end_account_sessions(self, user_id: int) -> None:
         """Sign an account out everywhere (used when it is deleted)."""
@@ -150,6 +157,14 @@ class AppState:
                 self.libraries[directory] = (config, Storage(config.db_path))
             return self.libraries[directory]
 
+    def open_libraries(self) -> list[tuple[Config, Storage]]:
+        """Libraries whose folders are watched: signed-in accounts, and guests whose tab is open."""
+        now = time.monotonic()
+        with self.lock:
+            users = {s.user["dir"] for s in self.sessions.values() if s.user
+                     and (s.user["kind"] == "account" or now - s.last_seen < GUEST_ACTIVE_SECONDS)}
+            return [self.libraries[d] for d in users if d in self.libraries]
+
     def sweep_guests(self) -> None:
         """Delete the libraries of guests whose tab went away (throttled; runs on requests)."""
         now = time.monotonic()
@@ -162,7 +177,13 @@ class AppState:
                 session = self.sessions.get(session_id)
                 return bool(session and now - session.last_seen < GUEST_ACTIVE_SECONDS)
 
-        for path in self.guests.sweep(is_active):
+        if not self.watcher.lock.acquire(blocking=False):
+            return  # a library is being checked or removed; the next sweep will do
+        try:
+            ended = self.guests.sweep(is_active)
+        finally:
+            self.watcher.lock.release()
+        for path in ended:
             self.drop_library(str(path))
         with self.lock:
             for token in [t for t, s in self.sessions.items()
@@ -258,8 +279,10 @@ def ocr_quality(confidence: float | None) -> str | None:
 
 
 def create_app(home: str | Path | None = None, models=None,
-               picker: Callable[[str | None], list[str]] = pick_screenshots) -> FastAPI:
-    """`models` is a BackgroundModels (started with the app when omitted); tests pass a stand-in."""
+               picker: Callable[[str | None], list[str]] = pick_screenshots,
+               watch_seconds: float | None = WATCH_SECONDS) -> FastAPI:
+    """`models` is a BackgroundModels (started with the app when omitted); tests pass a stand-in.
+    `watch_seconds` is the pause between checks for new screenshots; None never checks by itself."""
     state: AppState | None = None
 
     @asynccontextmanager
@@ -268,7 +291,10 @@ def create_app(home: str | Path | None = None, models=None,
         root = Path(home).expanduser().resolve() if home else snaprecall_home()
         state = AppState(root, models or BackgroundModels(load_config(root, create=False)), picker)
         app.state.snaprecall = state
+        if watch_seconds is not None:
+            state.watcher.start(watch_seconds)
         yield
+        state.watcher.stop()
         state.guests.delete_all_mine()
 
     app = FastAPI(title="SnapRecall", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -399,12 +425,13 @@ def create_app(home: str | Path | None = None, models=None,
             raise HTTPException(400, "Guests have no account to delete.")
         try:
             state.accounts.verify(lib.user["username"], body.password)  # before stopping any indexing
-            if not state.jobs.stop(str(lib.config.index_dir)):
-                raise HTTPException(409, "Indexing is still stopping. Try again in a moment.")
-            state.accounts.delete(User(lib.user["id"], lib.user["username"]), body.password)
+            with state.watcher.lock:
+                if not state.jobs.stop(str(lib.config.index_dir)):
+                    raise HTTPException(409, "Indexing is still stopping. Try again in a moment.")
+                state.accounts.delete(User(lib.user["id"], lib.user["username"]), body.password)
+                state.end_account_sessions(lib.user["id"])
         except AccountError as exc:
             raise HTTPException(400, str(exc)) from None
-        state.end_account_sessions(lib.user["id"])
         state.drop_library(lib.user["dir"])
         response.delete_cookie(COOKIE, path="/")
         return {"ok": True}
@@ -472,13 +499,14 @@ def create_app(home: str | Path | None = None, models=None,
         """Take over the library from before accounts existed (an account with an empty library only)."""
         if lib.user["kind"] != "account":
             raise HTTPException(400, "Sign in with an account to take over the earlier library.")
-        if state.jobs.has_active(str(lib.config.index_dir)):
-            raise HTTPException(409, "Wait for indexing to finish first.")
-        try:
-            state.accounts.claim_legacy_library(User(lib.user["id"], lib.user["username"]))
-        except AccountError as exc:
-            raise HTTPException(400, str(exc)) from None
-        state.drop_library(lib.user["dir"])  # reopened from the moved files on the next request
+        with state.watcher.lock:
+            if state.jobs.has_active(str(lib.config.index_dir)):
+                raise HTTPException(409, "Wait for indexing to finish first.")
+            try:
+                state.accounts.claim_legacy_library(User(lib.user["id"], lib.user["username"]))
+            except AccountError as exc:
+                raise HTTPException(400, str(exc)) from None
+            state.drop_library(lib.user["dir"])  # reopened from the moved files on the next request
         return {"ok": True}
 
     @app.post("/api/library/forget")
@@ -486,9 +514,10 @@ def create_app(home: str | Path | None = None, models=None,
         if body.folder not in [f.path for f in lib.storage.list_folders()]:
             raise HTTPException(404, "That folder isn't in your library.")
         # A run still adding to this folder would fail, or bring the folder back.
-        if not state.jobs.stop(str(lib.config.index_dir), body.folder):
-            raise HTTPException(409, "Indexing is still stopping. Try again in a moment.")
-        forget_folder(body.folder, lib.storage, lib.config)
+        with state.watcher.lock:
+            if not state.jobs.stop(str(lib.config.index_dir), body.folder):
+                raise HTTPException(409, "Indexing is still stopping. Try again in a moment.")
+            forget_folder(body.folder, lib.storage, lib.config)
         return {"ok": True}
 
     @app.post("/api/library/delete-all")
@@ -500,11 +529,18 @@ def create_app(home: str | Path | None = None, models=None,
     def restore(lib: Library = Depends(library)):
         return {"restored": lib.storage.restore_removed()}
 
+    @app.post("/api/library/watch")
+    def watch(body: WatchRequest, lib: Library = Depends(library)):
+        """Turn automatic indexing of new screenshots on or off for this library."""
+        state.watcher.switch(lib.config, lib.storage, body.on)
+        return state.watcher.status(lib.config, lib.storage)
+
     @app.get("/api/jobs")
     def jobs(lib: Library = Depends(library)):
         listed = state.jobs.jobs_for(str(lib.config.index_dir))
         return {"active": [j.snapshot() for j in listed if j.active],
-                "recent": [j.snapshot() for j in listed if not j.active][:5]}
+                "recent": [j.snapshot() for j in listed if not j.active][:5],
+                "watch": state.watcher.status(lib.config, lib.storage)}
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel(job_id: str, lib: Library = Depends(library)):

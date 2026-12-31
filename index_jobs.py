@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from config import Config
-from indexer import INDIVIDUAL, IndexReport, index_files, index_folder, refresh_folder
+from indexer import INDIVIDUAL, IndexReport, index_files, index_folder, index_found, refresh_folder
 from storage import Storage
 
 STOP_TIMEOUT = 60.0  # seconds to wait for a cancelled run to finish its current screenshot
@@ -44,6 +44,7 @@ class Job:
     folders: list[str]
     files: list[str]
     refresh: bool = False  # re-check what is already indexed instead of scanning for new screenshots
+    found: list[str] | None = None  # only these files of the folder, noticed by folder watching
     state: str = "queued"  # queued | waiting | running | done | cancelled | failed
     target: str = ""  # folder (or INDIVIDUAL) being indexed now
     target_number: int = 0
@@ -74,6 +75,7 @@ class Job:
     def snapshot(self) -> dict:
         return {
             "id": self.id, "state": self.state, "active": self.active, "refresh": self.refresh,
+            "automatic": self.found is not None,
             "target": self.target, "targetNumber": self.target_number, "targetCount": self.target_count,
             "done": self.done, "total": self.total, "current": self.current,
             "processed": self.processed, "failed": [{"path": p, "message": m} for p, m in self.failed],
@@ -92,12 +94,13 @@ class IndexJobs:
 
     # ---- submitting and watching -------------------------------------------
     def submit(self, storage: Storage, config: Config, folders: list[str] | None = None,
-               files: list[str] | None = None, refresh: bool = False) -> Job:
+               files: list[str] | None = None, refresh: bool = False,
+               found: list[str] | None = None) -> Job:
         """Queue indexing of `folders` (with subfolders) and/or individually chosen `files`.
         Files are indexed as one extra target, after the folders. With `refresh`, the screenshots
         already in `folders` are re-checked instead and nothing new is looked for (see
-        indexer.refresh_folder)."""
-        job = Job(secrets.token_hex(8), str(config.index_dir), list(folders or []), list(files or []), refresh)
+        indexer.refresh_folder). With `found`, only those files of the one folder are indexed."""
+        job = Job(secrets.token_hex(8), str(config.index_dir), list(folders or []), list(files or []), refresh, found)
         with self._lock:
             self._jobs.append(job)
             self._forget_old()
@@ -182,6 +185,8 @@ class IndexJobs:
                 args = (storage, config, self.models.ocr, self.models.embedder, progress, job.cancel.is_set)
                 if is_files:
                     report = index_files(job.files, *args)
+                elif job.found is not None:
+                    report = index_found(target, job.found, *args)
                 else:
                     report = (refresh_folder if job.refresh else index_folder)(target, *args)
             except (OSError, ValueError) as exc:

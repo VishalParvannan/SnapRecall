@@ -414,6 +414,17 @@ def refresh_folder(folder: str, storage: Storage, config: Config, ocr: OcrEngine
     return _index(folder, plan, storage, config, ocr, embedder, progress, cancel, record_scan=False)
 
 
+def index_found(folder: str, paths: list[str], storage: Storage, config: Config, ocr: OcrEngine | None = None,
+                embedder: Embedder | None = None, progress: ProgressFn | None = None,
+                cancel: CancelFn | None = None) -> IndexReport:
+    """Index just `paths`, files below an indexed `folder` that folder watching found (watcher.py).
+    Nothing is removed and no scan is recorded; files that are gone again are skipped."""
+    removed = storage.removed_paths()
+    present = [Path(p) for p in paths if p not in removed and Path(p).is_file()]
+    plan = _plan_paths(present, [], storage, ocr, embedder, config.enable_regions, config.verify_content)
+    return _index(folder, plan, storage, config, ocr, embedder, progress, cancel, record_scan=False)
+
+
 def _index(key: str, plan: ScanPlan, storage: Storage, config: Config, ocr: OcrEngine | None,
            embedder: Embedder | None, progress: ProgressFn | None,
            cancel: CancelFn | None = None, record_scan: bool = True) -> IndexReport:

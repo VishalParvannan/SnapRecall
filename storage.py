@@ -70,6 +70,10 @@ CREATE TABLE IF NOT EXISTS removed_images (   -- screenshots the user removed; s
     path        TEXT PRIMARY KEY,
     removed_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS settings (          -- this library's preferences
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_folder_images_image ON folder_images(image);
 CREATE INDEX IF NOT EXISTS idx_images_sha256 ON images(sha256);
 -- Which images changed, so records kept in memory can be refreshed one by one. Holds only the
@@ -247,6 +251,17 @@ class Storage:
                 return conn.execute("DELETE FROM removed_images").rowcount
             return conn.executemany("DELETE FROM removed_images WHERE path = ?", [(p,) for p in paths]).rowcount
 
+    # ---- settings ----------------------------------------------------------
+    def setting(self, key: str, default: str) -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
     # ---- folders and membership ------------------------------------------
     def save_folder(self, folder: str, complete: bool | None = None) -> None:
         """Register a folder; when `complete` is given, record a finished scan."""
@@ -314,6 +329,13 @@ class Storage:
         with self._connect() as conn:
             rows = conn.execute("SELECT image FROM folder_images WHERE folder = ?", (folder,))
             return {r["image"] for r in rows}
+
+    def member_files(self, folder: str) -> dict[str, tuple[int, int]]:
+        """Path -> (size, mtime_ns) as indexed, for every image in a folder."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT i.path, i.size, i.mtime_ns FROM folder_images m "
+                                "JOIN images i ON i.path = m.image WHERE m.folder = ?", (folder,))
+            return {r["path"]: (r["size"], r["mtime_ns"]) for r in rows}
 
     def add_members(self, folder: str, paths: list[str]) -> None:
         with self._connect() as conn:
