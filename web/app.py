@@ -48,7 +48,9 @@ from storage import ImageRecord, Storage
 STATIC = Path(__file__).parent / "static"
 ALL_FOLDERS = "__all__"
 COOKIE = "sr_session"
-GUEST_ACTIVE_SECONDS = 45  # a guest tab pings every ~15 s; silent for this long means it was closed
+# A guest tab silent for this long was closed. An open one checks in every second, but browsers slow
+# hidden tabs to about one request a minute, so this allows for two missed check-ins.
+GUEST_ACTIVE_SECONDS = 150
 BROWSE_LIMIT = 60
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 CSP = ("default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; "
@@ -300,8 +302,8 @@ def create_app(home: str | Path | None = None, models=None,
         return token, session
 
     def library(request: Request) -> Library:
+        _, session = session_of(request)  # first, so this visit counts before old guests are cleaned up
         state.sweep_guests()
-        _, session = session_of(request)
         if session is None or session.user is None:
             raise HTTPException(401, "Sign in first.")
         if session.user["kind"] == "guest" and not Path(session.user["dir"]).exists():
@@ -312,8 +314,8 @@ def create_app(home: str | Path | None = None, models=None,
         response.set_cookie(COOKIE, state.start_session(user), httponly=True, samesite="strict", path="/")
 
     def session_info(request: Request) -> dict:
-        state.sweep_guests()
         _, session = session_of(request)
+        state.sweep_guests()
         user = session.user if session else None
         if user and user["kind"] == "guest" and not Path(user["dir"]).exists():
             user = None

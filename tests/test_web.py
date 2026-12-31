@@ -3,6 +3,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -163,6 +164,26 @@ def test_guest_library_is_temporary(client, tmp_path):
     assert len(folders) == 1
     client.post("/api/session/logout")
     assert not folders[0].exists()
+
+
+def test_guest_library_survives_a_hidden_tab_but_not_a_closed_one(client, tmp_path, monkeypatch):
+    now = [1000.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+    monkeypatch.setattr("web.app.time", clock)
+    monkeypatch.setattr("accounts.time", clock)
+    client.post("/api/session/guest")
+    folder = next((tmp_path / "home" / "guests").iterdir())
+    for path in ("/api/jobs", "/api/session") * 5:  # browsers slow hidden tabs to one check-in a minute
+        now[0] += 60
+        assert client.get(path).status_code == 200 and folder.exists()
+    now[0] += 600  # the computer slept: the first request afterwards still finds the library
+    assert client.get("/api/library").status_code == 200
+
+    visitor = TestClient(client.app, base_url="http://127.0.0.1")  # the guest's tab is closed now
+    for _ in range(5):
+        now[0] += 60
+        visitor.get("/api/session")
+    assert not folder.exists()
 
 
 # ---- index, search, detail -------------------------------------------------------------
