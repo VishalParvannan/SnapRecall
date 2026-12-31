@@ -437,3 +437,16 @@ def test_an_account_with_screenshots_cannot_take_over(tmp_path):
         refused = client.post("/api/library/claim-legacy")
         assert refused.status_code == 400 and "already has" in refused.json()["error"]
         assert [f["label"] for f in client.get("/api/library").json()["folders"]] == ["mine"]
+
+
+def test_signing_out_frees_the_library_unless_another_window_uses_it(client):
+    ann = {"username": "ann", "password": "longenough", "confirm": "longenough"}
+    client.post("/api/session/register", json=ann)
+    other = TestClient(client.app, base_url="http://127.0.0.1", headers={"X-Requested-With": "SnapRecall"})
+    other.post("/api/session/login", json=ann)
+    client.get("/api/library")
+    libraries = client.app.state.snaprecall.libraries
+    client.post("/api/session/logout")
+    assert len(libraries) == 1
+    other.post("/api/session/logout")
+    assert not libraries

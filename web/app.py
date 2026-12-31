@@ -125,9 +125,11 @@ class AppState:
     def end_session(self, token: str) -> None:
         with self.lock:
             session = self.sessions.pop(token, None)
-        if session and session.user and session.user["kind"] == "guest":
-            self.drop_library(session.user["dir"])
-            self.guests.delete(Path(session.user["dir"]))
+            directory = session.user["dir"] if session and session.user else None
+            if directory and not any(s.user and s.user["dir"] == directory for s in self.sessions.values()):
+                self.libraries.pop(directory, None)  # nobody uses it now: free the records it keeps in memory
+        if directory and session.user["kind"] == "guest":
+            self.guests.delete(Path(directory))
 
     def end_account_sessions(self, user_id: int) -> None:
         """Sign an account out everywhere (used when it is deleted)."""

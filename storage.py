@@ -6,11 +6,17 @@ one of its subfolders) can both be indexed without interfering.
 
 Every operation opens its own short-lived connection, so the Storage
 object is safe to share between Streamlit sessions and threads.
+
+`all_images` and `folder_images` keep the records they read in memory. Triggers
+log which images change, so later calls reload only those, even when another
+Storage object or another process made the change. Treat the returned records
+as read-only: they are shared between callers.
 """
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -66,6 +72,25 @@ CREATE TABLE IF NOT EXISTS removed_images (   -- screenshots the user removed; s
 );
 CREATE INDEX IF NOT EXISTS idx_folder_images_image ON folder_images(image);
 CREATE INDEX IF NOT EXISTS idx_images_sha256 ON images(sha256);
+-- Which images changed, so records kept in memory can be refreshed one by one. Holds only the
+-- latest change per image, by rowid (no paths, so nothing about removed screenshots stays here).
+CREATE TABLE IF NOT EXISTS image_changes (
+    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+    image  INTEGER NOT NULL                    -- images.rowid
+);
+CREATE INDEX IF NOT EXISTS idx_image_changes_image ON image_changes(image);
+CREATE TRIGGER IF NOT EXISTS image_insert AFTER INSERT ON images BEGIN
+    DELETE FROM image_changes WHERE image = NEW.rowid;
+    INSERT INTO image_changes (image) VALUES (NEW.rowid);
+END;
+CREATE TRIGGER IF NOT EXISTS image_update AFTER UPDATE ON images BEGIN
+    DELETE FROM image_changes WHERE image = NEW.rowid;
+    INSERT INTO image_changes (image) VALUES (NEW.rowid);
+END;
+CREATE TRIGGER IF NOT EXISTS image_delete AFTER DELETE ON images BEGIN
+    DELETE FROM image_changes WHERE image = OLD.rowid;
+    INSERT INTO image_changes (image) VALUES (OLD.rowid);
+END;
 """
 
 
@@ -122,6 +147,9 @@ _ADDED_COLUMNS = {
 class Storage:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
+        self._cache_lock = threading.Lock()
+        self._records: dict[int, ImageRecord] | None = None  # images.rowid -> record, once loaded
+        self._seen = 0  # the last image_changes.seq included in _records
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -312,23 +340,33 @@ class Storage:
 
     def all_images(self) -> list[ImageRecord]:
         """Every image in at least one indexed folder (each listed once), newest file first."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                """SELECT * FROM images i
-                   WHERE EXISTS (SELECT 1 FROM folder_images m WHERE m.image = i.path)
-                   ORDER BY i.mtime_ns DESC, i.path"""
-            ).fetchall()
-        return [_to_record(r) for r in rows]
+        return self._members("SELECT DISTINCT image FROM folder_images")
 
     def folder_images(self, folder: str) -> list[ImageRecord]:
         """Images in a folder, newest file first."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                """SELECT i.* FROM images i JOIN folder_images m ON m.image = i.path
-                   WHERE m.folder = ? ORDER BY i.mtime_ns DESC, i.path""",
-                (folder,),
-            ).fetchall()
-        return [_to_record(r) for r in rows]
+        return self._members("SELECT image FROM folder_images WHERE folder = ?", folder)
+
+    def _members(self, sql: str, *params: str) -> list[ImageRecord]:
+        with self._cache_lock, self._connect() as conn:
+            conn.execute("BEGIN")  # one snapshot for the records and the folder's list of images
+            self._refresh(conn)
+            paths = {row["image"] for row in conn.execute(sql, params)}
+            found = [rec for rec in self._records.values() if rec.path in paths]
+        return sorted(found, key=lambda r: (-r.mtime_ns, r.path))
+
+    def _refresh(self, conn: sqlite3.Connection) -> None:
+        """Bring the records in memory up to date: all of them the first time, then only changed ones."""
+        latest = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM image_changes").fetchone()[0]
+        if self._records is None or latest < self._seen:
+            self._records = {r["row_id"]: _to_record(r) for r in conn.execute("SELECT rowid AS row_id, * FROM images")}
+        elif latest > self._seen:
+            for (row_id,) in conn.execute("SELECT image FROM image_changes WHERE seq > ?", (self._seen,)).fetchall():
+                row = conn.execute("SELECT * FROM images WHERE rowid = ?", (row_id,)).fetchone()
+                if row:
+                    self._records[row_id] = _to_record(row)
+                else:
+                    self._records.pop(row_id, None)
+        self._seen = latest
 
 
 def _delete_orphans(conn: sqlite3.Connection, paths: list[str]) -> list[ImageRecord]:
